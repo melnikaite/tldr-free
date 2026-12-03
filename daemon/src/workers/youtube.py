@@ -72,6 +72,14 @@ from src.workers.errors import (
 
 log = logging.getLogger(__name__)
 
+# Fixed file stem for everything yt-dlp writes. Never ``%(id)s``: for a direct
+# media link the generic extractor derives the id from the URL, and a signed
+# CDN URL (riverside.com: Policy/Signature/response-content-disposition query)
+# turns it into a ~1.7 KB "id" that overflows the 255-byte filename limit
+# (ENAMETOOLONG). Every download already gets its own directory (per-job audio
+# dir, per-call subtitle/frames scratch dir), so the id adds no uniqueness.
+MEDIA_STEM = "media"
+
 
 # ---------------------------------------------------------------------------
 # URL → video id
@@ -372,7 +380,7 @@ def _download_audio_sync(
         else (3, 8)
     )
 
-    output_template = str(dir / "%(id)s.%(ext)s")
+    output_template = str(dir / f"{MEDIA_STEM}.%(ext)s")
 
     # Build the post-processor: re-encode to opus at the configured cap so we
     # don't need to depend on what stream YouTube is currently serving.
@@ -453,7 +461,7 @@ def _download_audio_sync(
                     "audio-only HLS download failed for %s (%s); falling back to full download",
                     url, exc,
                 )
-                _remove_partials(dir, probed.get("id"))
+                _remove_partials(dir, MEDIA_STEM)
                 info = None
         if info is None:
             with YoutubeDL(ydl_opts) as ydl:
@@ -535,11 +543,9 @@ def _needs_audio_only_download(info: dict[str, Any]) -> bool:
     return True
 
 
-def _remove_partials(dir: Path, media_id: Any) -> None:
-    """Drop leftovers of a failed attempt (``<id>.mp4.part`` etc.)."""
-    if not media_id:
-        return
-    for p in dir.glob(f"{glob.escape(str(media_id))}.*"):
+def _remove_partials(dir: Path, stem: str) -> None:
+    """Drop leftovers of a failed attempt (``<stem>.mp4.part`` etc.)."""
+    for p in dir.glob(f"{glob.escape(stem)}.*"):
         with contextlib.suppress(OSError):
             p.unlink()
 
@@ -856,7 +862,7 @@ def _download_subtitles_sync(
         # ``_SUBTITLE_FORMAT_PREFERENCE``'s docstring above), so the actual
         # downloaded file's extension — not this preference string — decides
         # which parser runs.
-        out_template = str(dir / "%(id)s.%(ext)s")
+        out_template = str(dir / f"{MEDIA_STEM}.%(ext)s")
         dl_opts = {
             **_ydl_base_opts(cookie_path, http_headers),
             "skip_download": True,
@@ -869,7 +875,7 @@ def _download_subtitles_sync(
         with YoutubeDL(dl_opts) as ydl:
             info2 = ydl.extract_info(url, download=True) or {}
 
-        # Locate the produced file. yt-dlp stores it as <id>.<lang>.<ext>.
+        # Locate the produced file. yt-dlp stores it as <stem>.<lang>.<ext>.
         requested = info2.get("requested_subtitles") or {}
         sub_info = requested.get(chosen) or {}
         sub_path_str = sub_info.get("filepath")
@@ -877,13 +883,11 @@ def _download_subtitles_sync(
         if sub_path is None or not sub_path.exists():
             # Fallback: try the standard naming convention for each format we
             # know how to parse, in preference order.
-            video_id = info2.get("id")
-            if video_id:
-                for ext in _SUBTITLE_PARSERS:
-                    guess = dir / f"{video_id}.{chosen}.{ext}"
-                    if guess.exists():
-                        sub_path = guess
-                        break
+            for ext in _SUBTITLE_PARSERS:
+                guess = dir / f"{MEDIA_STEM}.{chosen}.{ext}"
+                if guess.exists():
+                    sub_path = guess
+                    break
         if sub_path is None or not sub_path.exists():
             log.warning("yt-dlp subtitles: file not found after download for %s", url)
             return None

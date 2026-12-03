@@ -83,9 +83,9 @@ def _audio_dir() -> Path:
 
 
 # Prefix of the per-job audio subdirectory under ``_audio_dir()``. Every
-# job downloads into its own ``job-<id>/`` so yt-dlp's ``%(id)s`` naming
-# (the bare URL basename for generic media, e.g. ``master``) can never make
-# two jobs share — or reuse, or delete — each other's audio file.
+# job downloads into its own ``job-<id>/`` so the fixed yt-dlp file stem
+# (``youtube.MEDIA_STEM``) can never make two jobs share — or reuse, or
+# delete — each other's audio file.
 JOB_AUDIO_DIR_PREFIX = "job-"
 
 

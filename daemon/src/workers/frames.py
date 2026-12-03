@@ -176,6 +176,7 @@ from src.storage.cookies import write_netscape_cookie_file
 from src.workers.errors import FrameExtractionError
 from src.workers.ffmpeg import ensure_ffmpeg_on_path, resolve_ffmpeg_dir
 from src.workers.jsruntime import deno_runtime_opt
+from src.workers.youtube import MEDIA_STEM
 
 log = logging.getLogger(__name__)
 
@@ -421,7 +422,7 @@ def _download_section_sync(
     # Video-only, no postprocessor: we only need pixels for ffmpeg to sample,
     # never an audio track, so there's nothing to mux/extract afterwards.
     fmt_filter = f"bestvideo[height<={max_height}]/worst[height<={max_height}]/worst"
-    output_template = str(dir / "%(id)s.section.%(ext)s")
+    output_template = str(dir / f"{MEDIA_STEM}.section.%(ext)s")
 
     ydl_opts: dict[str, Any] = {
         "format": fmt_filter,
@@ -480,7 +481,7 @@ def _download_full_sync(
     cookie_path = write_netscape_cookie_file(cookies, dir) if cookies else None
 
     fmt_filter = f"worst[height<={max_height}]/worst"
-    output_template = str(dir / "%(id)s.full.%(ext)s")
+    output_template = str(dir / f"{MEDIA_STEM}.full.%(ext)s")
 
     ydl_opts: dict[str, Any] = {
         "format": fmt_filter,

@@ -216,7 +216,7 @@ def test_download_section_sync_builds_expected_opts(
     assert opts["force_keyframes_at_cuts"] is False
     assert opts["ffmpeg_location"] == "/opt/homebrew/bin"
     assert opts["js_runtimes"] == {"deno": {"path": "/data/deno/deno"}}
-    assert opts["outtmpl"] == str(tmp_path / "%(id)s.section.%(ext)s")
+    assert opts["outtmpl"] == str(tmp_path / "media.section.%(ext)s")
     assert "cookiefile" not in opts
 
 
@@ -562,10 +562,10 @@ async def test_fetch_frames_happy_path(
         ydl = _FakeYoutubeDL(opts)
 
         def extract_info(url: str, download: bool = True) -> dict[str, Any]:
-            Path(opts["outtmpl"].replace("%(id)s", "vid").replace("%(ext)s", "mp4")).write_bytes(
+            Path(opts["outtmpl"].replace("%(ext)s", "mp4")).write_bytes(
                 b"fake video"
             )
-            path = opts["outtmpl"].replace("%(id)s", "vid").replace("%(ext)s", "mp4")
+            path = opts["outtmpl"].replace("%(ext)s", "mp4")
             return {"requested_downloads": [{"filepath": path}]}
 
         ydl.extract_info = extract_info  # type: ignore[method-assign]
