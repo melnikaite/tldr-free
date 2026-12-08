@@ -1,9 +1,10 @@
 // "Follow" mode for the side panel's page-level scroll (summary stream + chat).
 //
-// Auto-scroll to the bottom only while the reader is AT the bottom. Any
-// user-initiated upward scroll (wheel, touch drag, keyboard, scrollbar drag)
-// turns following off immediately; scrolling back down to the bottom turns
-// it on again. Our own scrolls are told apart from the user's by remembering
+// Auto-scroll to the bottom only while the reader is AT the very bottom. Any
+// user-initiated upward movement (wheel, touch drag, keyboard, scrollbar
+// drag) turns following off immediately — even a 1-4 px trackpad nudge that
+// still lies within AT_BOTTOM_PX of the end. Only the user's own downward
+// (or stationary) scroll that lands at the bottom turns it on again. Our own scrolls are told apart from the user's by remembering
 // the scrollTop we set: a scroll event landing exactly there is ours.
 //
 // Wheel / key / touch handlers flip following off synchronously so a fast
@@ -44,6 +45,19 @@ export function programmaticScrollTo(/** @type {number} */ top) {
   _lastTop = r.scrollTop;
 }
 
+/**
+ * Call immediately BEFORE writing new streamed content. If the page does not
+ * overflow the viewport right now, there is nothing to scroll — the reader is
+ * necessarily at the bottom — so the coming growth is followed even if
+ * following was switched off (e.g. by a job switch scrolling to the top).
+ * Checked against the live layout, never a remembered height, so a long
+ * restored text the reader sits at the top of is never yanked down.
+ */
+export function noteBeforeContentUpdate() {
+  const r = _root();
+  if (r.scrollHeight - window.innerHeight <= AT_BOTTOM_PX) _following = true;
+}
+
 /** Scroll to the end — only while following. */
 export function followScrollToEnd() {
   if (!_following) return;
@@ -81,7 +95,10 @@ window.addEventListener("scroll", () => {
     return;
   }
   _progTop = null;
-  if (_atBottom()) _following = true;
-  else if (top < _lastTop) _following = false;  // scrollbar drag / anything else upward
+  // Upward is checked FIRST: a small upward nudge still inside AT_BOTTOM_PX
+  // must not re-enable following, or the next streamed delta yanks the view
+  // back down and the reader can never escape.
+  if (top < _lastTop) _following = false;
+  else if (_atBottom()) _following = true;
   _lastTop = top;
 }, { passive: true });

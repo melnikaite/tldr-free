@@ -601,13 +601,6 @@ body {
      Overriding to 0 lets normal shrink-to-fit + wrapping take over. */
   min-width: 0;
 }
-/* Transient: set by chat.js between the first "delta" and "done", while the
-   bubble holds a raw markdown text node rather than rendered HTML. Without
-   pre-wrap the model's line breaks collapse and a streaming answer reads as
-   one run-on blob until it snaps into formatted markup at the end. */
-.chat-bubble-inner--streaming {
-  white-space: pre-wrap;
-}
 .chat-bubble--user .chat-bubble-inner {
   background: var(--user-bg);
   color: var(--user-fg);

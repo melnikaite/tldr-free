@@ -6,8 +6,9 @@
 // switch, the side panel calls renderHistory(jobId, items) below to redraw
 // the stored bubbles before any new turn.
 //
-// Token streaming: append plain text to the assistant bubble as it arrives,
-// then re-render via lib/markdown.js once the stream ends.
+// Token streaming: re-render the accumulated answer via lib/markdown.js as
+// it arrives (rAF-throttled), so tables/lists form live; "done" renders the
+// final content once more.
 //
 // Note — timecodes: qa.txt instructs the LLM to include [MM:SS] markers ONLY
 // when (a) the answer came from the material (not web_search/general knowledge),
@@ -23,16 +24,16 @@
 //   Problem B — badge conflict: #stage-badge is also owned by app.js; any
 //     SSE job-update event calls setStage(null) and silently clears our QA state.
 //   Problem C — repaint throttle: Chrome throttles repaints for sidepanels
-//     that don't have focus; textNode.data updates happen but don't paint
+//     that don't have focus; bubble updates happen but don't paint
 //     until the panel regains focus.
 //
 // Solution:
 //   - Toggle .tab--qa-active on the Summary TAB BUTTON (always visible,
 //     even from the Transcript pane). The CSS adds a pulsing dot. No conflict
 //     with app.js (which only toggles .tab--active).
-//   - Keep module-level refs to the live text node + accumulated string so a
-//     window.focus / visibilitychange listener can re-touch the node and
-//     force Chrome to repaint the streaming text immediately.
+//   - Keep module-level refs to the live bubble + accumulated string so a
+//     window.focus / visibilitychange listener can re-render the bubble and
+//     force Chrome to repaint the streaming answer immediately.
 //   - Scrolling uses lib/scroll-follow.js "follow" mode: auto-scroll only
 //     while the reader is at the bottom; nothing ever jumps on answer done.
 //
@@ -61,7 +62,7 @@ import { daemon } from "../lib/daemon-client.js";
 import { buildFrameRow } from "../lib/frame-thumbnails.js";
 import { renderMarkdown } from "../lib/markdown.js";
 import { chatDraftKey } from "../lib/active-job.js";
-import { followScrollToEnd, setFollowing } from "../lib/scroll-follow.js";
+import { followScrollToEnd, noteBeforeContentUpdate, setFollowing } from "../lib/scroll-follow.js";
 
 /** @import { ChatMessage, FrameRef, JobDetails } from "../lib/api-types.js" */
 
@@ -176,12 +177,14 @@ const _summaryTabBtn = /** @type {HTMLButtonElement | null} */ (
 );
 
 // Live streaming state — module-level so the focus-recovery listener can
-// re-touch the text node and force Chrome to repaint throttled updates, AND
+// re-render the bubble and force Chrome to repaint throttled updates, AND
 // so renderHistory() can re-attach a still-running turn's bubble when the
 // user tabs back to the job it belongs to (see the ownership note up top).
-/** @type {Text | null} */
-let _liveTextNode = null;
 let _liveAcc = "";
+// Pending requestAnimationFrame id for the throttled markdown re-render of
+// the live bubble (null = none scheduled).
+/** @type {number | null} */
+let _liveRaf = null;
 // The job the in-flight turn belongs to — independent of `chatJobId` (which
 // job is on screen). The two agree while the turn owns the DOM and diverge
 // the moment the user switches away.
@@ -203,17 +206,45 @@ function _setQaActive(active) {
 }
 
 // When the sidepanel regains window focus or document visibility, Chrome's
-// paint throttle lifts. Re-set the text node data to flush any accumulated
-// tokens that were written but not painted while the panel was backgrounded.
-// Guarded by ownership: if the user switched away from the turn's job,
-// `_liveTextNode` still points at a node that renderHistory already ripped
-// out of the document (or that belongs to a job no longer displayed) —
-// touching it would be a silent no-op at best and is exactly the kind of
-// write into detached DOM this whole fix exists to prevent.
+// paint throttle lifts (and rAF callbacks may have been held back). Render
+// the live bubble synchronously to flush tokens that arrived while the panel
+// was backgrounded. Ownership is checked inside `_renderLiveBubble`: if the
+// user switched away, `_liveBubbleEl` may be detached DOM we must not touch.
 function _repaintIfStreaming() {
-  if (_liveTextNode !== null && _ownsChatDom(_liveTurnJobId)) {
-    _liveTextNode.data = _liveAcc; // re-assign triggers a repaint
+  if (_liveAcc) _renderLiveBubble();
+}
+
+/** Cancel a pending throttled live-bubble render, if any. */
+function _cancelLiveRender() {
+  if (_liveRaf !== null) {
+    cancelAnimationFrame(_liveRaf);
+    _liveRaf = null;
   }
+}
+
+/**
+ * Render the accumulated answer (`_liveAcc`) as markdown into the live
+ * bubble — same renderer and timecode-link job as the "done" branch, so
+ * tables/lists appear while streaming instead of snapping in at the end.
+ * No-op unless the turn's job is the one on screen.
+ */
+function _renderLiveBubble() {
+  _cancelLiveRender();
+  const jobId = _liveTurnJobId;
+  if (!_liveBubbleEl || !_liveAcc || !_ownsChatDom(jobId)) return;
+  const job = activeJob?.id === jobId ? activeJob : null;
+  noteBeforeContentUpdate();  // nothing to scroll yet → reader is at the bottom
+  _liveBubbleEl.innerHTML = renderMarkdown(_liveAcc, job);
+  scrollMessagesToEnd();
+}
+
+/** Throttle live re-renders to one per animation frame. */
+function _scheduleLiveRender() {
+  if (_liveRaf !== null) return;
+  _liveRaf = requestAnimationFrame(() => {
+    _liveRaf = null;
+    _renderLiveBubble();
+  });
 }
 window.addEventListener("focus", _repaintIfStreaming);
 document.addEventListener("visibilitychange", () => {
@@ -450,14 +481,15 @@ function _markPending(inner, id) {
 
 /**
  * (Re)build the DOM for the in-flight turn tracked by `_liveTurnJobId` and
- * point `_liveBubbleEl` / `_liveWrapEl` / `_liveTextNode` at it. Called from
+ * point `_liveBubbleEl` / `_liveWrapEl` at it. Called from
  * two places: `_runQaTurn`, when a turn starts while its job already owns
  * the chat list, and `renderHistory`, when the user tabs back to a job that
  * has a turn still running. Both call sites have already verified
  * `chatJobId === _liveTurnJobId` — this function trusts that and does not
  * re-check ownership itself.
  *
- * Shows a spinner if no tokens have arrived yet, or the raw accumulated text
+ * Shows a spinner if no tokens have arrived yet, or the accumulated answer
+ * rendered as markdown
  * (`_liveAcc`) if the stream started/continued while the job was off screen
  * — otherwise reattaching would show a spinner even though the answer is
  * half-typed already.
@@ -467,13 +499,10 @@ function _attachLiveTurnBubble() {
   _liveBubbleEl = bubble;
   _liveWrapEl = /** @type {HTMLElement | null} */ (bubble.closest(".chat-bubble"));
   if (_liveAcc) {
-    bubble.classList.add("chat-bubble-inner--streaming");
-    _liveTextNode = document.createTextNode(_liveAcc);
-    bubble.appendChild(_liveTextNode);
+    _renderLiveBubble();
   } else {
     bubble.innerHTML =
       `<span class="thinking-dots"><span></span><span></span><span></span></span>`;
-    _liveTextNode = null;
   }
   // Activate the pulsing-dot on the Summary tab button. Visible from any
   // pane — critical because the thinking-dots spinner inside #pane-summary
@@ -487,8 +516,8 @@ function _clearLiveTurnState() {
   _liveTurnJobId = null;
   _liveBubbleEl = null;
   _liveWrapEl = null;
-  _liveTextNode = null;
   _liveAcc = "";
+  _cancelLiveRender();
 }
 
 /**
@@ -509,8 +538,8 @@ async function _runQaTurn(jobId, question) {
   _liveTurnJobId = jobId;
   _liveBubbleEl = null;
   _liveWrapEl = null;
-  _liveTextNode = null;
   _liveAcc = "";
+  _cancelLiveRender();
   // Collected from a "frames" event, if the LOOK step found any moment
   // actually relevant to the question (see api-types.js AIFramesEvent).
   /** @type {FrameRef[]} */
@@ -533,24 +562,13 @@ async function _runQaTurn(jobId, question) {
       } else if (ev.type === "delta") {
         _liveAcc += ev.delta;
         if (!_ownsChatDom(jobId)) continue; // request keeps streaming, just not painting
-        if (_liveTextNode === null && _liveBubbleEl) {
-          // First token — replace spinner with streaming text. While this
-          // text node is live the bubble holds RAW markdown, not rendered
-          // HTML, so it needs pre-wrap to keep the model's line breaks; the
-          // class is dropped again once "done" swaps in real markup.
-          _liveBubbleEl.innerHTML = "";
-          _liveBubbleEl.classList.add("chat-bubble-inner--streaming");
-          _liveTextNode = document.createTextNode("");
-          _liveBubbleEl.appendChild(_liveTextNode);
-        }
-        if (_liveTextNode) {
-          _liveTextNode.data = _liveAcc;
-          scrollMessagesToEnd();
-        }
+        // Re-render markdown at most once per frame (first token replaces
+        // the spinner). Ownership is re-checked when the frame fires.
+        if (_liveBubbleEl) _scheduleLiveRender();
       } else if (ev.type === "done") {
         const final = ev.content || "";
+        _cancelLiveRender();
         if (_ownsChatDom(jobId) && _liveBubbleEl) {
-          _liveBubbleEl.classList.remove("chat-bubble-inner--streaming");
           // Render WITH timecode links — the QA prompt now ensures [MM:SS]
           // markers only appear when the answer came from the material, so any
           // marker the LLM emits is a real jump target (not a web_search hallucination).
@@ -572,8 +590,8 @@ async function _runQaTurn(jobId, question) {
         _clearLiveTurnState();
         return;
       } else if (ev.type === "error") {
+        _cancelLiveRender();
         if (_ownsChatDom(jobId) && _liveBubbleEl) {
-          _liveBubbleEl.classList.remove("chat-bubble-inner--streaming");
           _setQaActive(false);
           renderErrorBubble(_liveBubbleEl, ev.error || "Error.");
         }
@@ -583,8 +601,8 @@ async function _runQaTurn(jobId, question) {
     }
   } catch (err) {
     console.error("[TLDR] aiStream qa failed", err);
+    _cancelLiveRender();
     if (_ownsChatDom(jobId) && _liveBubbleEl) {
-      _liveBubbleEl.classList.remove("chat-bubble-inner--streaming");
       _setQaActive(false);
       renderErrorBubble(_liveBubbleEl, err instanceof Error ? err.message : String(err));
     }

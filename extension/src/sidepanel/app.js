@@ -49,7 +49,7 @@ import {
 } from "../lib/page-videos.js";
 import { normalizeUrl, pickTabForUrl, sameMediaPage } from "../lib/url.js";
 import { PAGE_JOB_KINDS, activeJobKey, searchHandoffKey } from "../lib/active-job.js";
-import { followScrollToEnd, programmaticScrollTo, setFollowing } from "../lib/scroll-follow.js";
+import { followScrollToEnd, noteBeforeContentUpdate, programmaticScrollTo, setFollowing } from "../lib/scroll-follow.js";
 import { escapeHtml, stringifyError } from "../lib/utils.js";
 import {
   setActiveJob as _chatSetActiveJob,
@@ -1998,6 +1998,7 @@ function _attachStreamSubscription(job) {
     rafId = requestAnimationFrame(() => {
       rafId = null;
       if (acc) {
+        noteBeforeContentUpdate();  // nothing to scroll yet → reader is at the bottom
         streamEl.innerHTML = renderMarkdown(acc, job);
         followScrollToEnd();  // only while the reader sits at the bottom
       }
