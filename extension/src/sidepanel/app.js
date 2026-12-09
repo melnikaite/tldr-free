@@ -50,6 +50,7 @@ import {
 import { normalizeUrl, pickTabForUrl, sameMediaPage } from "../lib/url.js";
 import { PAGE_JOB_KINDS, activeJobKey, searchHandoffKey } from "../lib/active-job.js";
 import { followScrollToEnd, noteBeforeContentUpdate, programmaticScrollTo, setFollowing } from "../lib/scroll-follow.js";
+import { isPointerHeld, onPointerRelease, patchChildren } from "../lib/live-render.js";
 import { escapeHtml, stringifyError } from "../lib/utils.js";
 import {
   setActiveJob as _chatSetActiveJob,
@@ -1997,9 +1998,10 @@ function _attachStreamSubscription(job) {
     if (rafId !== null) return;
     rafId = requestAnimationFrame(() => {
       rafId = null;
-      if (acc) {
+      // Drag-select in progress: keep accumulating, flush on release.
+      if (acc && !isPointerHeld()) {
         noteBeforeContentUpdate();  // nothing to scroll yet → reader is at the bottom
-        streamEl.innerHTML = renderMarkdown(acc, job);
+        patchChildren(streamEl, renderMarkdown(acc, job));
         followScrollToEnd();  // only while the reader sits at the bottom
       }
     });
@@ -2007,8 +2009,11 @@ function _attachStreamSubscription(job) {
   const cancelRender = () => {
     if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null; }
   };
+  // Flush text held back during a drag-select. Unsubscribed together with
+  // the event subscription so a torn-down stream never writes stale DOM.
+  const offRelease = onPointerRelease(scheduleRender);
 
-  activeStreamUnsubscribe = eventStream.subscribe((ev) => {
+  const unsubEvents = eventStream.subscribe((ev) => {
     if (ev.job_id !== job.id) return;
     if (ev.type === "stage") {
       setStage(ev.stage, ev.detail);
@@ -2066,6 +2071,11 @@ function _attachStreamSubscription(job) {
       renderState({ mode: "error", message: error, job: freshJob });
     }
   });
+  activeStreamUnsubscribe = () => {
+    unsubEvents();
+    offRelease();
+    cancelRender();
+  };
 }
 
 // ---------------------------------------------------------------------------

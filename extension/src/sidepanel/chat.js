@@ -63,6 +63,7 @@ import { buildFrameRow } from "../lib/frame-thumbnails.js";
 import { renderMarkdown } from "../lib/markdown.js";
 import { chatDraftKey } from "../lib/active-job.js";
 import { followScrollToEnd, noteBeforeContentUpdate, setFollowing } from "../lib/scroll-follow.js";
+import { isPointerHeld, onPointerRelease, patchChildren } from "../lib/live-render.js";
 
 /** @import { ChatMessage, FrameRef, JobDetails } from "../lib/api-types.js" */
 
@@ -232,9 +233,12 @@ function _renderLiveBubble() {
   _cancelLiveRender();
   const jobId = _liveTurnJobId;
   if (!_liveBubbleEl || !_liveAcc || !_ownsChatDom(jobId)) return;
+  // Drag-select in progress: keep accumulating; onPointerRelease flushes.
+  if (isPointerHeld()) return;
   const job = activeJob?.id === jobId ? activeJob : null;
   noteBeforeContentUpdate();  // nothing to scroll yet → reader is at the bottom
-  _liveBubbleEl.innerHTML = renderMarkdown(_liveAcc, job);
+  // Patch, not innerHTML: unchanged blocks keep their nodes so a selection survives.
+  patchChildren(_liveBubbleEl, renderMarkdown(_liveAcc, job));
   scrollMessagesToEnd();
 }
 
@@ -247,6 +251,8 @@ function _scheduleLiveRender() {
   });
 }
 window.addEventListener("focus", _repaintIfStreaming);
+// Flush text held back during a drag-select (guards live in _renderLiveBubble).
+onPointerRelease(() => { if (_liveAcc) _scheduleLiveRender(); });
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") _repaintIfStreaming();
 });
