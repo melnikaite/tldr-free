@@ -743,6 +743,10 @@ class Message(BaseModel):
 
 class MessagesListResponse(BaseModel):
     items: list[Message]
+    # True while a QA turn for this job is still running in the daemon (it
+    # outlives the HTTP connection that started it). The side panel then
+    # re-attaches via GET /ai/qa/{job_id}/live to follow the answer.
+    qa_in_flight: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -754,8 +758,13 @@ class MessagesListResponse(BaseModel):
 # Triggers a new QA call. Streams answer tokens, persists user + assistant
 # messages (visible via GET /jobs/{id}/messages), emits done with message_id.
 #
-# Response is text/event-stream. Each frame is `data: <json>\n\n`.
-# The stream ends with either `done` or `error`.
+# Response is text/event-stream. Each frame is `data: <json>\n\n`; `: ping`
+# comment frames are heartbeats during silent phases (LLM prefill).
+# The stream ends with either `done` or `error`. The turn itself runs
+# detached and survives a client disconnect; 409 while another turn for the
+# same job is in flight. GET /ai/qa/{job_id}/live re-attaches (same events,
+# starting with a snapshot: stage, frames, accumulated text as one delta;
+# 404 when nothing is in flight).
 
 
 class AIStreamRequest(BaseModel):

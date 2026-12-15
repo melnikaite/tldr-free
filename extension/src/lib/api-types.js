@@ -479,6 +479,9 @@
 /**
  * @typedef {object} MessagesListResponse
  * @property {ChatMessage[]} items
+ * @property {boolean} [qa_in_flight] a QA turn for this job is still running
+ *   in the daemon (it outlives the HTTP connection) — re-attach via
+ *   GET /ai/qa/{job_id}/live (daemon.aiQaLive).
  */
 
 // ---------------------------------------------------------------------------

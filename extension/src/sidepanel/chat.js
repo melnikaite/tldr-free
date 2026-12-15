@@ -65,7 +65,7 @@ import { chatDraftKey } from "../lib/active-job.js";
 import { followScrollToEnd, noteBeforeContentUpdate, setFollowing } from "../lib/scroll-follow.js";
 import { isPointerHeld, onPointerRelease, patchChildren } from "../lib/live-render.js";
 
-/** @import { ChatMessage, FrameRef, JobDetails } from "../lib/api-types.js" */
+/** @import { AIStreamEvent, ChatMessage, FrameRef, JobDetails } from "../lib/api-types.js" */
 
 /** @type {JobDetails | null} */
 let activeJob = null;
@@ -540,16 +540,17 @@ function _clearLiveTurnState() {
  * @param {string} question
  */
 async function _runQaTurn(jobId, question) {
-  // Reset live-turn state for this new turn.
+  _beginLiveTurn(jobId);
+  await _consumeQaStream(jobId, daemon.aiQa({ job_id: jobId, question }));
+}
+
+/** Reset live-turn state for a new (or re-attached) turn of `jobId` and paint its bubble if on screen. */
+function _beginLiveTurn(jobId) {
   _liveTurnJobId = jobId;
   _liveBubbleEl = null;
   _liveWrapEl = null;
   _liveAcc = "";
   _cancelLiveRender();
-  // Collected from a "frames" event, if the LOOK step found any moment
-  // actually relevant to the question (see api-types.js AIFramesEvent).
-  /** @type {FrameRef[]} */
-  let frameRefs = [];
 
   // Create the assistant bubble only while this job's chat is the one on
   // screen. If it isn't, the turn still runs (below) — it just doesn't paint
@@ -557,9 +558,23 @@ async function _runQaTurn(jobId, question) {
   if (_ownsChatDom(jobId)) {
     _attachLiveTurnBubble();
   }
+}
 
+/**
+ * Consume one QA event stream — the POST /ai/qa response or a re-attach
+ * via GET /ai/qa/{id}/live — into the live bubble, until done/error.
+ * `_beginLiveTurn(jobId)` must have been called first.
+ *
+ * @param {string} jobId
+ * @param {AsyncGenerator<AIStreamEvent, void, void>} stream
+ */
+async function _consumeQaStream(jobId, stream) {
+  // Collected from a "frames" event, if the LOOK step found any moment
+  // actually relevant to the question (see api-types.js AIFramesEvent).
+  /** @type {FrameRef[]} */
+  let frameRefs = [];
   try {
-    for await (const ev of daemon.aiQa({ job_id: jobId, question })) {
+    for await (const ev of stream) {
       if (ev.type === "stage") {
         // Stage events (e.g. "thinking") arrive before first delta — the
         // pulsing dot already covers the "in progress" signal; no extra UI needed.
@@ -610,10 +625,77 @@ async function _runQaTurn(jobId, question) {
     _cancelLiveRender();
     if (_ownsChatDom(jobId) && _liveBubbleEl) {
       _setQaActive(false);
-      renderErrorBubble(_liveBubbleEl, err instanceof Error ? err.message : String(err));
+      renderErrorBubble(_liveBubbleEl, _qaErrorMessage(err));
     }
     _clearLiveTurnState();
   }
+}
+
+/** Human-readable text for a thrown QA stream error. @param {unknown} err */
+function _qaErrorMessage(err) {
+  if (/** @type {any} */ (err)?.status === 409) {
+    return "Another answer for this page is still being generated (perhaps from another window). Wait for it to finish, then ask again.";
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * The daemon reports a QA turn in flight for `jobId` that this panel isn't
+ * running (panel reopened/reloaded mid-answer, or another window asked).
+ * Follow it via GET /ai/qa/{id}/live exactly like a normal turn, holding
+ * `qaInFlight` so new questions queue until it finishes. Skipped when this
+ * panel is already running a turn (only one live bubble at a time).
+ *
+ * @param {string} jobId
+ */
+async function _attachDaemonTurn(jobId) {
+  if (qaInFlight || _liveTurnJobId !== null) return;
+  qaInFlight = true;
+  let gone = false;
+  try {
+    _beginLiveTurn(jobId);
+    const stream = daemon.aiQaLive(jobId);
+    // Peek the first event so a 404 (turn finished between the history
+    // fetch and now) is handled quietly instead of as an error bubble.
+    let first;
+    try {
+      first = await stream.next();
+    } catch (err) {
+      if (/** @type {any} */ (err)?.status !== 404) throw err;
+      gone = true;
+    }
+    if (gone) {
+      _cancelLiveRender();
+      if (_ownsChatDom(jobId)) {
+        _liveWrapEl?.remove();
+        _setQaActive(false);
+      }
+      _clearLiveTurnState();
+    } else {
+      await _consumeQaStream(jobId, (async function* () {
+        if (first && !first.done) yield first.value;
+        yield* stream;
+      })());
+    }
+  } catch (err) {
+    console.error("[TLDR] qa re-attach failed", err);
+    _cancelLiveRender();
+    if (_ownsChatDom(jobId) && _liveBubbleEl) {
+      _setQaActive(false);
+      renderErrorBubble(_liveBubbleEl, _qaErrorMessage(err));
+    }
+    _clearLiveTurnState();
+  } finally {
+    qaInFlight = false;
+  }
+  // The answer landed in the DB just before we attached: show it.
+  if (gone && _ownsChatDom(jobId)) {
+    daemon.listMessages(jobId)
+      .then(({ items }) => renderHistory(jobId, items))
+      .catch((err) => console.warn("[TLDR] listMessages failed", err));
+  }
+  // Questions queued while we followed the turn.
+  _drain().catch((err) => console.error("[TLDR] qa drain failed", err));
 }
 
 // ---------------------------------------------------------------------------
@@ -637,11 +719,16 @@ async function _runQaTurn(jobId, question) {
  * they land out of order the older response must not overwrite a newer
  * job's chat — hence the ownership check below, same rule as `_runQaTurn`.
  *
+ * `opts.qaInFlight` (from GET /jobs/{id}/messages) says the daemon is still
+ * answering a question for this job; if this panel isn't the one running
+ * that turn, it re-attaches via `_attachDaemonTurn`.
+ *
  * @param {string} jobId
  * @param {ChatMessage[]} items
+ * @param {{ qaInFlight?: boolean }} [opts]
  * @returns {Promise<void>}
  */
-export async function renderHistory(jobId, items) {
+export async function renderHistory(jobId, items, opts = {}) {
   if (!messages) return;
   if (jobId !== chatJobId) return; // stale response — a different job is on screen now
   const job = activeJob?.id === jobId ? activeJob : null;
@@ -676,6 +763,9 @@ export async function renderHistory(jobId, items) {
   // — see `_attachLiveTurnBubble`. Otherwise just settle the scroll position.
   if (_liveTurnJobId === jobId) {
     _attachLiveTurnBubble();
+  } else if (opts.qaInFlight && !qaInFlight && _liveTurnJobId === null) {
+    // Not awaited: it runs until the turn ends. Paints its bubble now.
+    _attachDaemonTurn(jobId);
   } else {
     scrollMessagesToEnd();
   }

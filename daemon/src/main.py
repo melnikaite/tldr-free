@@ -20,6 +20,7 @@ from src.logging_setup import configure_logging
 from src.storage import repo
 from src.storage.db import dispose_engine, init_engine
 from src.storage.migrations import run_migrations
+from src.workers import qa_turns
 from src.workers.queue import get_queue, re_enqueue_pending
 from src.workers.retention import retention_worker
 from src.workers.runner import whisper_worker
@@ -86,6 +87,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         log.info("TLDR daemon shutting down")
+        await qa_turns.cancel_all()
         for t in worker_tasks:
             t.cancel()
         retention_task.cancel()

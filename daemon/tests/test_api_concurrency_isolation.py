@@ -53,6 +53,7 @@ from src.storage.db import dispose_engine, init_engine
 from src.storage.migrations import run_migrations
 from src.workers import broker as broker_mod
 from src.workers import control as control_mod
+from src.workers import qa_turns as qa_turns_mod
 from src.workers import queue as queue_mod
 
 _MAT_RE = re.compile(r"MAT-([A-Z0-9]+)")
@@ -81,6 +82,7 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     queue_mod.reset_queue()
     broker_mod.reset_broker()
     control_mod.reset_control()
+    qa_turns_mod.reset()
     dispose_engine()
 
 
@@ -265,31 +267,99 @@ async def test_qa_two_jobs_concurrently_never_mix(
     await _assert_messages(job_b, [("QB", "B")])
 
 
-@pytest.mark.parametrize("concurrency", [1, 4])
-async def test_qa_same_job_two_questions_concurrently(
-    env: Any, monkeypatch: pytest.MonkeyPatch, concurrency: int
+async def test_qa_same_job_second_question_409_while_in_flight(
+    env: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _set_llm_concurrency(env, monkeypatch, concurrency)
+    """One QA turn per job: a second POST while the first is in flight is a
+    409 (nothing persisted for it); a GET /ai/qa/{id}/live started mid-turn
+    replays the snapshot then follows the turn to `done`."""
     fake = FakeLLM(QAScript)
     monkeypatch.setattr(llm_client, "call_with_dialect_adaptation", fake)
     job = _make_done_job("S")
     other = _make_done_job("O")  # bystander: must stay empty
+    gate = fake.ev(fake.gates, "Q1")
 
-    if concurrency > 1:
-        fake.gates["Q1"] = fake.ev(fake.finished, "Q2")
+    async with _client() as c:
+        t1 = asyncio.create_task(
+            c.post("/ai/qa", json={"job_id": job, "question": "What about Q-Q1?"})
+        )
+        await asyncio.wait_for(fake.ev(fake.started, "Q1").wait(), timeout=5)
+        for _ in range(5):  # let the first chunk reach the turn's buffer
+            await asyncio.sleep(0)
 
-    r1, r2 = await _run_two_qas(fake, [(job, "Q1"), (job, "Q2")])
+        r2 = await c.post("/ai/qa", json={"job_id": job, "question": "What about Q-Q2?"})
+        assert r2.status_code == 409, r2.text
+        assert "already being answered" in r2.json()["detail"]
+
+        msgs = (await c.get(f"/jobs/{job}/messages")).json()
+        assert msgs["qa_in_flight"] is True
+        assert (await c.get(f"/ai/qa/{other}/live")).status_code == 404
+
+        live = asyncio.create_task(c.get(f"/ai/qa/{job}/live"))
+        await asyncio.sleep(0.05)
+        gate.set()
+        r1, rl = await asyncio.gather(t1, live)
+
     _assert_qa_response(r1.text, "Q1", "S")
-    _assert_qa_response(r2.text, "Q2", "S")
-    if concurrency > 1:
-        assert fake.log == [("start", "Q1"), ("start", "Q2"), ("end", "Q2"), ("end", "Q1")]
+    assert rl.status_code == 200
+    ev = _sse_events(rl.text)
+    # Snapshot first: the stage so far, then the accumulated text as ONE delta.
+    assert ev[0] == {"type": "stage", "stage": "thinking", "detail": None}
+    assert ev[1] == {"type": "delta", "delta": "ans<Q1>"}
+    assert "".join(e["delta"] for e in ev if e["type"] == "delta") == _expected_answer("Q1", "S")
+    assert ev[-1]["type"] == "done" and ev[-1]["content"] == _expected_answer("Q1", "S")
 
-    await _assert_messages(job, [("Q1", "S"), ("Q2", "S")])
-    # Each assistant row follows its OWN user row's question (pairing is by
-    # content; ids interleave under concurrency, so order is not asserted).
-    rows = repo.list_messages(job)
-    assert len(rows) == 4
+    await _assert_messages(job, [("Q1", "S")])
+    async with _client() as c:
+        assert (await c.get(f"/jobs/{job}/messages")).json()["qa_in_flight"] is False
+        assert (await c.get(f"/ai/qa/{job}/live")).status_code == 404
     assert repo.list_messages(other) == []
+
+
+async def test_qa_client_disconnect_mid_turn_still_persists_answer(
+    env: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The panel going away mid-answer ends only the relay: the detached turn
+    finishes and stores the assistant message."""
+    from src.api import ai as ai_mod
+    from src.api.schemas import AIStreamRequest
+    from src.workers import qa_turns
+
+    fake = FakeLLM(QAScript)
+    monkeypatch.setattr(llm_client, "call_with_dialect_adaptation", fake)
+    job = _make_done_job("D")
+    gate = fake.ev(fake.gates, "Q1")
+
+    resp = await ai_mod.qa(AIStreamRequest(job_id=job, question="What about Q-Q1?"))
+    body = resp.body_iterator
+    got: list[str] = []
+    async for frame in body:  # type: ignore[union-attr]
+        got.append(str(frame))
+        if '"delta"' in str(frame):
+            break
+    caplog.set_level("INFO", logger="src.workers.qa_turns")
+    await body.aclose()  # type: ignore[union-attr]  # = client disconnect
+    assert any("disconnected" in r.message for r in caplog.records)
+
+    turn = qa_turns.get_turn(job)
+    assert turn is not None and turn.task is not None
+    gate.set()
+    await asyncio.wait_for(turn.task, timeout=5)
+
+    await _assert_messages(job, [("Q1", "D")])
+    assert qa_turns.get_turn(job) is None
+
+
+async def test_qa_relay_sends_heartbeat_while_silent() -> None:
+    from src.workers import qa_turns
+
+    turn = qa_turns.QATurn(job_id="hb")
+    q = turn.subscribe()
+    gen = qa_turns.relay(turn, q, heartbeat=0.01)
+    assert await gen.__anext__() == ": ping\n\n"
+    turn.publish({"type": "done", "content": "x", "message_id": 1})
+    frames = [f async for f in gen]
+    assert frames[-1].startswith("data: ") and '"done"' in frames[-1]
 
 
 # ---------------------------------------------------------------------------

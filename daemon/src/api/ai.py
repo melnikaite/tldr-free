@@ -1,8 +1,10 @@
-"""POST /ai/qa — streaming Q&A endpoint.
+"""POST /ai/qa — streaming Q&A endpoint, and GET /ai/qa/{job_id}/live.
 
-Triggers a fresh QA call against the job's extracted content, streams
-answer tokens, persists the user + assistant messages in SQLite, and
-emits a final `done` event with the assistant message_id.
+POST persists the user's question, then starts a detached QA turn (see
+``workers/qa_turns.py``) that outlives the HTTP connection: the SSE response
+only relays the turn's events. The turn persists the assistant message and
+ends with `done` (carrying its message_id) or `error`. One turn per job at a
+time (409 otherwise). GET .../live re-attaches to a turn in flight.
 
 Stream framing: text/event-stream, each frame is ``data: <json>\\n\\n``.
 The stream ends with either `done` or `error`.
@@ -10,7 +12,6 @@ The stream ends with either `done` or `error`.
 
 from __future__ import annotations
 
-import json
 import logging
 from collections.abc import AsyncIterator
 from typing import Any
@@ -18,27 +19,18 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, status
 from fastapi.responses import StreamingResponse
 
-from src.api.schemas import AUDIO_TRANSCRIPT_SOURCES, AIStreamRequest, JobStatus
-from src.config import get_config
-from src.llm import degeneration
-from src.llm import qa as llm_qa
+from src.api.schemas import AIStreamRequest, JobStatus
 from src.storage import repo
-from src.workers import timecodes
-from src.workers.broker import (
-    delta_event,
-    done_event,
-    error_event,
-    stage_event,
-)
+from src.workers import qa_turns
+from src.workers.broker import error_event
 
 log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/ai", tags=["ai"])
 
 
-def _sse(event: dict[str, Any]) -> str:
-    """Encode one broker-shaped event as a single SSE frame."""
-    return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+async def _single(event: dict[str, Any]) -> AsyncIterator[str]:
+    yield qa_turns.sse(event)
 
 
 @router.post(
@@ -64,91 +56,52 @@ async def qa(req: AIStreamRequest) -> StreamingResponse:
             f"job {req.job_id} is not done yet (status={job.status!r}); "
             "wait for the summary before asking questions",
         )
-    return StreamingResponse(_qa_stream(job, req.question.strip()), media_type="text/event-stream")
-
-
-async def _qa_stream(job: Any, question: str) -> AsyncIterator[str]:
-    """Trigger a QA call, stream the answer, persist user + assistant messages."""
-    job_id = job.id
-    cfg = get_config()
-
-    # Persist the user's question first — even if the LLM crashes mid-stream,
-    # the question stays in history.
     try:
-        repo.add_message(job_id, role="user", content=question)
+        turn = qa_turns.reserve(job.id)
+    except qa_turns.TurnInFlight:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "a question about this page is already being answered; "
+            "wait for that answer before asking another",
+        ) from None
+
+    # Persist the user's question first — even if the LLM crashes mid-stream
+    # (or the client goes away), the question stays in history.
+    question = req.question.strip()
+    try:
+        repo.add_message(job.id, role="user", content=question)
     except Exception as exc:
-        log.exception("failed to persist user message for job %s", job_id)
-        yield _sse(error_event(f"could not save message: {exc}"))
-        return
-
-    # Need raw_text or summary_md to ground the answer.
-    if not (job.raw_text or job.summary_md):
-        yield _sse(error_event("this job has no extracted content yet"))
-        return
-
-    yield _sse(stage_event("thinking"))
-
-    from_audio = job.transcript_source in AUDIO_TRANSCRIPT_SOURCES
-
-    parts: list[str] = []
-    # Collected from any `{"type": "frames", "items": [...]}` event the LOOK
-    # step emits (see llm/qa.py's stream_answer) — persisted alongside the
-    # assistant message below so reopening this job's chat renders the same
-    # thumbnails without redoing the LOOK step. Stays empty when the LOOK
-    # step never ran, or ran but found nothing relevant.
-    frame_refs: list[dict[str, Any]] = []
-    # Stop as soon as the answer degenerates into a repetition loop (filler
-    # runs, a paragraph/bullet cycle) — see llm/degeneration.py. The streamed
-    # deltas can't be retracted, but the `done` event below carries the
-    # trimmed answer and the side panel re-renders the bubble from it.
-    label = f"qa job {job_id}"
-    watch = degeneration.LoopWatch(label)
-    answer_stream = llm_qa.stream_answer(
-        job=job,
-        question=question,
-        output_language=cfg.output.language_name,
-        from_audio=from_audio,
-    )
-    try:
-        async for item in answer_stream:
-            if isinstance(item, str):
-                parts.append(item)
-                yield _sse(delta_event(item))
-                if watch.feed(item):
-                    # Closing the generator cancels the LLM request.
-                    await degeneration.aclose_quietly(answer_stream)
-                    break
-            elif item.get("type") == "frames":
-                frame_refs.extend(item.get("items") or [])
-                yield _sse(item)
-            else:
-                # Stage event from tool use (e.g. {"type": "stage", "stage": "searching"}).
-                yield _sse(item)
-    except Exception as exc:
-        log.exception("QA stream failed for job %s", job_id)
-        yield _sse(error_event(f"qa failed: {exc}"))
-        return
-
-    # Cut the looped tail (if any), then strip leftover filler lines (bare
-    # [MM:SS] dumps, tag-only lines) that a loop cut doesn't cover because
-    # they sit mid-answer, so the stored — and reloaded — message is clean.
-    answer = llm_qa.clean_answer(degeneration.trim("".join(parts), label=label).strip())
-    # Document sources (web page / PDF) have no timecodes to begin with, so
-    # any [MM:SS] marker here is a model hallucination — strip it deterministically.
-    if not from_audio:
-        answer = timecodes.strip_all_timecodes(answer)
-    if not answer:
-        yield _sse(error_event("LLM returned empty answer"))
-        return
-
-    try:
-        assistant = repo.add_message(
-            job_id, role="assistant", content=answer, frame_refs=frame_refs or None
+        qa_turns.release(turn)
+        log.exception("failed to persist user message for job %s", job.id)
+        return StreamingResponse(
+            _single(error_event(f"could not save message: {exc}")),
+            media_type="text/event-stream",
         )
-        message_id = assistant.id
-    except Exception:
-        log.exception("failed to persist assistant message for job %s", job_id)
-        yield _sse(done_event(answer, message_id=None))
-        return
 
-    yield _sse(done_event(answer, message_id=message_id))
+    queue = turn.subscribe()  # before the task runs, so no event is missed
+    qa_turns.start_turn(turn, job, question)
+    return StreamingResponse(qa_turns.relay(turn, queue), media_type="text/event-stream")
+
+
+@router.get(
+    "/qa/{job_id}/live",
+    response_class=StreamingResponse,
+    responses={
+        200: {
+            "content": {"text/event-stream": {}},
+            "description": (
+                "Re-attach to the job's in-flight QA turn: a snapshot (stage, frames, "
+                "accumulated text as one delta) then live events until done/error."
+            ),
+        },
+        404: {"description": "No QA turn in flight for this job."},
+    },
+)
+async def qa_live(job_id: str) -> StreamingResponse:
+    turn = qa_turns.get_turn(job_id)
+    if turn is None or turn.finished:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"no QA turn in flight for job {job_id}")
+    queue = turn.subscribe()
+    return StreamingResponse(qa_turns.relay(turn, queue), media_type="text/event-stream")
+
+

@@ -271,7 +271,7 @@ async def test_stream_summarize_stops_loop(monkeypatch: pytest.MonkeyPatch) -> N
 async def test_qa_done_event_and_stored_answer_are_trimmed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from src.api import ai as ai_mod
+    from src.workers import qa_turns as ai_mod
 
     closed = False
 
@@ -296,7 +296,10 @@ async def test_qa_done_event_and_stored_answer_are_trimmed(
     monkeypatch.setattr(ai_mod.llm_qa, "stream_answer", fake_answer)
     monkeypatch.setattr(ai_mod.repo, "add_message", fake_add_message)
     job = types.SimpleNamespace(id="j1", raw_text="x", summary_md="y", transcript_source="whisper")
-    frames = [f async for f in ai_mod._qa_stream(job, "q")]
+    turn = ai_mod.reserve(job.id)
+    queue = turn.subscribe()
+    ai_mod.start_turn(turn, job, "q")
+    frames = [f async for f in ai_mod.relay(turn, queue)]
     done = json.loads(frames[-1].removeprefix("data: "))
     assert done["type"] == "done"
     assert closed

@@ -2176,8 +2176,8 @@ function abortActiveStream() {
 /** @param {string} jobId */
 async function loadHistory(jobId) {
   try {
-    const { items } = await daemon.listMessages(jobId);
-    renderHistory(jobId, items);
+    const { items, qa_in_flight } = await daemon.listMessages(jobId);
+    renderHistory(jobId, items, { qaInFlight: !!qa_in_flight });
   } catch (err) {
     console.warn("[TLDR] listMessages failed", err);
     renderHistory(jobId, []);

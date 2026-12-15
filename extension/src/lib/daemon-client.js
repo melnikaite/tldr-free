@@ -52,7 +52,7 @@ async function request(path, init) {
 const SSE_CHUNK_TIMEOUT_MS = 120_000;
 
 /**
- * SSE generator — POST `path` with `body` and yield each parsed `data:` frame
+ * SSE generator — POST `path` with `body` (GET when `body` is null) and yield each parsed `data:` frame
  * as the typed event union `T`. Used by both /ai/stream modes (summary, QA).
  *
  * @template T
@@ -63,15 +63,19 @@ const SSE_CHUNK_TIMEOUT_MS = 120_000;
  */
 async function* sseStream(path, body, opts = {}) {
   const baseUrl = await getBaseUrl();
-  const res = await fetch(`${baseUrl}${path}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-    body: JSON.stringify(body),
-    signal: opts.signal,
-  });
+  const res = await fetch(`${baseUrl}${path}`, body == null
+    ? { method: "GET", headers: { Accept: "text/event-stream" }, signal: opts.signal }
+    : {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+      body: JSON.stringify(body),
+      signal: opts.signal,
+    });
   if (!res.ok || !res.body) {
     const text = await res.text().catch(() => "");
-    throw new Error(`${res.status} ${res.statusText}: ${text}`);
+    const err = new Error(`${res.status} ${res.statusText}: ${text}`);
+    /** @type {any} */ (err).status = res.status;
+    throw err;
   }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
@@ -82,15 +86,17 @@ async function* sseStream(path, body, opts = {}) {
       // we throw and let the caller's `finally` clean up. Needs Promise.race
       // (not AbortSignal.timeout on fetch) because the timeout resets on
       // every successful chunk.
+      /** @type {ReturnType<typeof setTimeout> | undefined} */
+      let stallTimer;
       const { value, done } = await Promise.race([
         reader.read(),
-        new Promise((_, reject) =>
-          setTimeout(
+        new Promise((_, reject) => {
+          stallTimer = setTimeout(
             () => reject(new Error(`SSE stream stalled (no chunk for ${SSE_CHUNK_TIMEOUT_MS}ms)`)),
             SSE_CHUNK_TIMEOUT_MS,
-          ),
-        ),
-      ]);
+          );
+        }),
+      ]).finally(() => clearTimeout(stallTimer));
       if (done) break;
       buf += decoder.decode(value, { stream: true });
       let idx;
@@ -98,6 +104,9 @@ async function* sseStream(path, body, opts = {}) {
         const frame = buf.slice(0, idx);
         buf = buf.slice(idx + 2);
         for (const line of frame.split("\n")) {
+          // Lines starting with ":" are SSE comments (the daemon's `: ping`
+          // heartbeat during LLM prefill) — ignored here, but the chunk that
+          // carried them already reset the stall timeout above.
           if (line.startsWith("data: ")) {
             const json = line.slice(6);
             if (json) {
@@ -463,6 +472,17 @@ export const daemon = {
    * @returns {AsyncGenerator<AIStreamEvent, void, void>}
    */
   aiQa: (req) => sseStream("/ai/qa", req),
+
+  /**
+   * Re-attach to a QA turn still running in the daemon for `jobId` (it
+   * outlives the POST that started it). Yields the same events as `aiQa`,
+   * starting with a snapshot: stage, frames, accumulated text as one delta.
+   * Throws an Error with `status === 404` when nothing is in flight.
+   *
+   * @param {string} jobId
+   * @returns {AsyncGenerator<AIStreamEvent, void, void>}
+   */
+  aiQaLive: (jobId) => sseStream(`/ai/qa/${encodeURIComponent(jobId)}/live`, null),
 
   /**
    * Fetch a self-contained diagnostics report for the user to review and

@@ -358,7 +358,7 @@ lookup for the same article.
 
 ## Chat persistence
 
-Per Q&A turn: `chat.js` calls `daemon.aiStream({ job_id, question })` which
+Per Q&A turn: `chat.js` calls `daemon.aiQa({ job_id, question })` which
 (a) persists the user message, (b) streams answer tokens, (c) persists the
 assistant message. On job switch, `app.js` calls `daemon.listMessages(jobId)`
 and `chat.renderHistory(jobId, items)` — bubbles survive tab switches, browser
@@ -368,6 +368,16 @@ of order) and re-attaches a still-streaming turn's bubble if one is in flight
 for that job — see the shared-DOM ownership note atop `chat.js`. No "clear
 chat" UI; deleting the Job from the Library drops its `Message` rows via FK
 cascade.
+
+**Turns outlive the panel.** The daemon runs each QA turn detached from the
+POST (see events.md), so closing/reloading the panel mid-answer doesn't lose
+it. `listMessages` returns `qa_in_flight`; when it's true and this panel has
+no turn of its own, `renderHistory` calls `_attachDaemonTurn`, which follows
+`daemon.aiQaLive(jobId)` (GET /ai/qa/{id}/live: snapshot + live events)
+through the same `_consumeQaStream` loop as a normal turn, holding
+`qaInFlight` so new questions queue until it ends. A 404 there (turn ended
+in between) just reloads history. A 409 from POST (another panel's turn in
+flight) shows a readable error in the bubble.
 
 **Question queue (chat.js).** The job id of a question is always `chatJobId`
 (the job on screen in this panel), never storage. Entries are `{jobId, text}`;

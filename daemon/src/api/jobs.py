@@ -57,7 +57,7 @@ from src.api.schemas import (
     Message as MessageModel,
 )
 from src.storage import bundle, repo
-from src.workers import deixis, frames, pipeline, timecodes, youtube
+from src.workers import deixis, frames, pipeline, qa_turns, timecodes, youtube
 from src.workers.broker import get_stream_buffer
 from src.workers.deixis import DeixisCategory
 from src.workers.errors import FrameExtractionError
@@ -1274,4 +1274,7 @@ def list_messages(job_id: str) -> MessagesListResponse:
     if repo.get_job(job_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"job {job_id} not found")
     rows = repo.list_messages(job_id)
-    return MessagesListResponse(items=[_to_message(r) for r in rows])
+    return MessagesListResponse(
+        items=[_to_message(r) for r in rows],
+        qa_in_flight=qa_turns.is_in_flight(job_id),
+    )
