@@ -40,6 +40,35 @@ pause still means "no NEW dequeue on any worker" while "up to N
 already-running tasks finish normally" — the same contract as before, just
 with N in flight instead of 1.
 
+## Opt-in ASR: short first-pass requests + drift/gap repair
+
+Both off by default (any OpenAI-compatible backend must behave as before).
+
+- `whisper.request_seconds` (0 = off): `_first_pass_payload` replaces the
+  first `_call_whisper` of each unit (whole file or chunk). The unit is cut
+  lazily at pauses (one ffmpeg `silencedetect` pass,
+  `asr_text.plan_request_windows`: middle of the last pause in
+  `(0.4*max, max]`, else a hard cut) into 16 kHz WAV cuts, each through
+  `_call_whisper`, merged into one payload with unit-relative times. The
+  merged `language` is the majority by seconds among reported ones (never
+  "first request wins"). Coverage, chunk offsets, language pinning stay
+  per unit. Degrades to one request (no ffmpeg / unknown duration) or a
+  fixed grid (silencedetect failed); HTTP errors propagate as in the chunk
+  loop. Not the same as `max_chunk_seconds` (300 s drifted more than whole).
+- `whisper.repair_model` (empty = off), `repair_max_seconds`:
+  `_repair_transcript` runs in `transcribe_audio` after coverage, before
+  the final collapse. Dominant language = metadata, else `detect_language`
+  over the full text. Drift = English function words (`asr_text.is_drifted`;
+  only drift INTO English is handled). Gaps >= 3 s only when VAD confirms
+  speech. Windows are processed chronologically up to the budget; a reply
+  is accepted only if non-empty, not drifted, not a loop, and >= 40% of the
+  original's words — otherwise the original stays. Repair requests carry NO
+  `language` on purpose: told `language=de`, Qwen translates genuine English
+  speech into German, which no text check can detect. Two consecutive HTTP
+  failures stop repair; requests have a 120 s timeout. Text-only replies are
+  spread over the window (`asr_text.spread_text`). Diagnostics: counts and
+  seconds only (`repair_*`, `request_seconds`, `first_pass_requests`).
+
 ## POST /jobs is async, always
 
 Returns 202 with `{id, kind, status}` immediately and spawns a background

@@ -561,6 +561,24 @@ whisper:
   vad_max_seconds: 600.0       # per-call budget on seconds of audio VAD examines
 ```
 
+Two more opt-in settings target ASR models that cannot be pinned to a
+language and drift into English (measured with `parakeet-cpp-tdt-0.6b-v3`
+on a German webinar):
+
+```yaml
+whisper:
+  request_seconds: 15                 # 0 (default) = off; first pass as short requests cut at pauses
+  repair_model: qwen3-1.7b-crispasr   # empty (default) = off; re-asks drifted segments + VAD-confirmed gaps
+  repair_max_seconds: 900             # ceiling on audio sent to repair_model per transcription
+```
+
+English function-word share by first-pass request length: whole file 8.3%,
+300 s 33.9%, 30 s 12.4%, 15 s 2.7%. Repair brought 15 s down to 0.7%. The
+repair model is never the primary (it invents dialogue on silence); its
+output replaces the original only when it is non-empty, not itself
+drifted, not a repetition loop and not implausibly short, and gaps are
+filled only where VAD confirms speech.
+
 `silero-vad-ggml` is a ~2 MB model that runs on LocalAI's existing
 `whisper` backend — install it from the model gallery; no extra backend or
 service beyond what transcription already needs.

@@ -122,6 +122,18 @@ whisper:
   coverage_recheck_budget_factor: 2.0
   min_coverage_rechecks: 4
   max_coverage_rechecks: 20
+  # OPTIONAL (default off). Upper bound in seconds for ONE first-pass ASR
+  # request: each unit (whole file / chunk) is sent as short requests cut at
+  # pauses and merged back. Fixes language drift on models that can't be
+  # pinned to a language (parakeet-tdt-0.6b-v3 on a German webinar: English
+  # share 8.3% whole-file, 33.9% at 300s, 2.7% at 15s). 0 = off.
+  # request_seconds: 15
+  # OPTIONAL (default off). Second ASR model on the same backend that
+  # re-asks only segments that drifted into English and gaps VAD confirms
+  # hold speech (gaps need vad_model). Its text is kept only if it passes
+  # strict checks; otherwise the original stays.
+  # repair_model: qwen3-1.7b-crispasr
+  # repair_max_seconds: 900   # ceiling on audio re-asked per transcription
 
 # ---------------------------------------------------------------------------
 # Backend: Gemma 4 E4B (Ollama) — uncomment to switch back from the Qwen3-VL

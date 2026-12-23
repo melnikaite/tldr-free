@@ -209,7 +209,10 @@ class WhisperConfig(_ApiKeyConfigMixin):
     # max(chunks implied by max_upload_mb, chunks implied by this cap). 300s
     # (5 min) sits comfortably below the measured 748s failure while staying
     # long enough that ordinary well-behaved audio isn't needlessly
-    # over-chunked.
+    # over-chunked. This bounds decode loops only — it is NOT the knob for
+    # language drift: on parakeet-cpp-tdt-0.6b-v3 300s requests drifted into
+    # English MORE than one whole-file request did. Use request_seconds
+    # below for that.
     max_chunk_seconds: float = 300.0
     # Multiplier applied to "how many _MAX_RECHECK_SLICE_SECONDS-sized
     # slices would it take to recheck this UNIT's entire window" to get that
@@ -263,6 +266,33 @@ class WhisperConfig(_ApiKeyConfigMixin):
     # second of audio examined — so the 600s default costs on the order of
     # 21s, comfortably affordable once per transcription unit.
     vad_max_seconds: float = 600.0
+    # Upper bound (seconds) for ONE first-pass ASR request. 0 (the default)
+    # = off: each unit (whole file, or each max_chunk_seconds/max_upload_mb
+    # chunk) is sent as a single request, as before. When > 0, each unit's
+    # first pass is instead sent as consecutive short requests cut at pauses
+    # (ffmpeg silencedetect) and merged back; coverage checks, chunking and
+    # language pinning still work per unit. This is NOT max_chunk_seconds
+    # with a smaller value — that one only sizes chunks.
+    # MEASURED (30:28 German webinar, parakeet-cpp-tdt-0.6b-v3, which cannot
+    # be pinned to a language and drifts into English): English function-
+    # word share by request length — whole file 8.3%, 300s 33.9% (and ~half
+    # the words lost), 60s 16.9%, 30s 12.4%, 20s 5.1%, 15s 2.7%, 10s 3.0%.
+    # Long requests drift; ~15 is a good value for Parakeet.
+    request_seconds: float = 0.0
+    # Optional SECOND ASR model on the same backend (e.g.
+    # "qwen3-1.7b-crispasr") used after the first pass to re-ask only (a)
+    # segments that drifted into English while the transcript's dominant
+    # language is something else, and (b) gaps VAD confirms hold speech
+    # (gaps are only filled when vad_model is set). Empty = off. Never the
+    # primary: measured, Qwen invents dialogue on silence and has ~2x
+    # Parakeet's WER on Russian, so its output is accepted only under
+    # strict checks and the original text is kept otherwise. Measured with
+    # request_seconds=15 on the webinar above: English share 2.7% -> 0.7%,
+    # no gaps left, 168s of audio re-asked.
+    repair_model: str = ""
+    # Ceiling on total seconds of audio sent to repair_model per
+    # transcription (windows are processed in chronological order).
+    repair_max_seconds: float = 900.0
 
 
 # ISO 639-1 → English language name. Small enough to inline; covers the
