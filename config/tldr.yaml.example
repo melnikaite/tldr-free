@@ -124,6 +124,10 @@ whisper:
   coverage_recheck_budget_factor: 2.0
   min_coverage_rechecks: 4
   max_coverage_rechecks: 20
+  # Optional speaker diarization (LocalAI-only `/audio/diarization`, like
+  # vad_model). Empty = off. Labels speakers in the transcript and passes
+  # them to the summary and Q&A.
+  # diarization_model: parakeet-cpp-nemotron-3-diarization
 
 # ---------------------------------------------------------------------------
 # Backend: Gemma 4 E4B (Ollama) — uncomment to switch back from the Qwen3-VL

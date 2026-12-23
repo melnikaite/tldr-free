@@ -84,6 +84,7 @@ from typing import Any
 from src.config import get_config
 from src.llm import client as llm_client
 from src.llm import vision as _vision
+from src.llm.summary import SPEAKER_LABELS_NOTE
 from src.llm.tokens import count_tokens
 from src.workers import deixis as _deixis
 from src.workers import search as _search
@@ -263,14 +264,42 @@ def _load_prompt(name: str) -> str:
     return (_PROMPTS_DIR / name).read_text(encoding="utf-8")
 
 
-def _select_context(job: Any) -> str:
-    """Pick raw_text if it fits in the model's context; otherwise summary_md."""
-    raw = getattr(job, "raw_text", None) or ""
+def _speaker_transcript(job: Any) -> str | None:
+    """``[MM:SS] Name: ...`` transcript from raw_segments_json + current
+    speaker names, or None when the job has no speaker labels."""
+    raw_segments = getattr(job, "raw_segments_json", None)
+    if not raw_segments:
+        return None
+    try:
+        segments = json.loads(raw_segments)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(segments, list):
+        return None
+    segments = [s for s in segments if isinstance(s, dict)]
+    if not _timecodes.segments_have_speakers(segments):
+        return None
+    names = _timecodes.parse_speaker_names(getattr(job, "speaker_names_json", None))
+    window = get_config().youtube.segment_window_seconds
+    return _timecodes.build_speaker_marked_text(segments, window, names) or None
+
+
+def _select_context_labelled(job: Any) -> tuple[str, bool]:
+    """(context, has_speaker_labels): the speaker-labelled transcript, else
+    raw_text, if it fits in the model's context; otherwise summary_md."""
     summary = getattr(job, "summary_md", None) or ""
     budget = get_config().llm.context_length - _PROMPT_OVERHEAD_TOKENS
+    labelled = _speaker_transcript(job)
+    if labelled and count_tokens(labelled) <= budget:
+        return labelled, True
+    raw = getattr(job, "raw_text", None) or ""
     if raw and count_tokens(raw) <= budget:
-        return raw
-    return summary
+        return raw, False
+    return summary, False
+
+
+def _select_context(job: Any) -> str:
+    return _select_context_labelled(job)[0]
 
 
 def _plan_context(job: Any, *, fallback: str) -> str:
@@ -278,7 +307,14 @@ def _plan_context(job: Any, *, fallback: str) -> str:
     full transcript. The plan only judges sufficiency + drafts a query, so the
     summary is enough; it also halves the plan-call prefill and biases toward
     searching (the summary omits detail), which is the behaviour we want."""
-    return getattr(job, "summary_md", None) or fallback
+    context = getattr(job, "summary_md", None) or fallback
+    # The summary predates any rename, so tell the planner who is who; else a
+    # question about "Alice" looks unanswerable and goes to web search.
+    names = _timecodes.parse_speaker_names(getattr(job, "speaker_names_json", None))
+    if names:
+        who = "; ".join(f"Speaker {int(k) + 1} is {names[k]}" for k in sorted(names, key=int))
+        context = f"{context}\n\nSpeakers in this recording: {who}."
+    return context
 
 
 def _plan_messages(
@@ -332,7 +368,12 @@ def _answer_messages(
     frame_findings: str,
     from_audio: bool,
     web_search_enabled: bool = True,
+    speaker_labels: bool = False,
 ) -> list[dict[str, Any]]:
+    if speaker_labels:
+        # Next to the material, never after "Answer:": there the format hint
+        # made the model copy the transcript instead of answering.
+        context = f"({SPEAKER_LABELS_NOTE})\n\n{context}"
     timestamp_rules = (
         _TIMESTAMP_RULES_TRANSCRIPT if from_audio else _TIMESTAMP_RULES_DOCUMENT
     )
@@ -421,7 +462,7 @@ async def stream_answer(
 
     See module docstring for the plan → look → search → synthesis flow.
     """
-    context = _select_context(job)
+    context, speaker_labels = _select_context_labelled(job)
     title = getattr(job, "title", None) or ""
     candidates = _deixis_candidates_for_job(job)
 
@@ -543,6 +584,7 @@ async def stream_answer(
         frame_findings="\n\n".join(frame_findings),
         from_audio=from_audio,
         web_search_enabled=web_search_enabled,
+        speaker_labels=speaker_labels,
     )
     async for delta in llm_client.stream_with_messages(
         messages,

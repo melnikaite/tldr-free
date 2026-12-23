@@ -1135,3 +1135,53 @@ async def test_irrelevant_moment_skips_frames_event_but_keeps_finding(
     assert not [i for i in items if isinstance(i, dict) and i.get("type") == "frames"]
     synthesis_prompt = streamed[0][0]["content"]
     assert "no information relevant to the question" in synthesis_prompt
+
+
+@dataclass
+class _SpeakerJob:
+    title: str | None
+    raw_text: str | None
+    summary_md: str | None
+    raw_segments_json: str | None = None
+    speaker_names_json: str | None = None
+
+
+_SPEAKER_SEGMENTS = json.dumps([
+    {"start": 0.0, "end": 2.0, "text": "I am Alice.", "speaker": 0},
+    {"start": 3.0, "end": 5.0, "text": "Nice to meet you.", "speaker": 1},
+])
+
+
+def test_select_context_uses_speaker_labels_and_current_names() -> None:
+    job = _SpeakerJob("t", "[00:00] I am Alice.\n", "sum", _SPEAKER_SEGMENTS)
+    ctx, labelled = qa_mod._select_context_labelled(job)
+    assert labelled is True
+    assert "[00:00] Speaker 1: I am Alice." in ctx
+    job.speaker_names_json = '{"0": "Alice"}'
+    assert "[00:00] Alice: I am Alice." in qa_mod._select_context(job)
+
+
+def test_select_context_without_speakers_is_raw_text() -> None:
+    segs = json.dumps([{"start": 0.0, "end": 2.0, "text": "Hi."}])
+    job = _SpeakerJob("t", "[00:00] Hi.\n", "sum", segs)
+    assert qa_mod._select_context_labelled(job) == ("[00:00] Hi.\n", False)
+
+
+def test_answer_prompt_speaker_rule_only_when_labelled() -> None:
+    kwargs: dict[str, Any] = dict(
+        output_language="English", title="t", context="c", question="q",
+        web_results="", frame_findings="", from_audio=True,
+    )
+    plain = qa_mod._answer_messages(**kwargs)[0]["content"]
+    labelled = qa_mod._answer_messages(**kwargs, speaker_labels=True)[0]["content"]
+    assert "Speaker N" not in plain
+    # The note sits with the material; after "Answer:" the model copied lines.
+    assert labelled.endswith(plain[plain.index("Visual findings from the video:"):])
+    assert "never invent names" in labelled
+
+
+def test_plan_context_names_renamed_speakers() -> None:
+    job = types.SimpleNamespace(summary_md="Speaker 1 spoke.", speaker_names_json=None)
+    assert qa_mod._plan_context(job, fallback="x") == "Speaker 1 spoke."
+    job.speaker_names_json = '{"0": "Ann"}'
+    assert qa_mod._plan_context(job, fallback="x").endswith("Speaker 1 is Ann.")

@@ -49,6 +49,7 @@ The output is deterministic and pure: same input → same output.
 from __future__ import annotations
 
 import difflib
+import json
 import math
 import re
 from collections.abc import AsyncIterator, Mapping
@@ -125,7 +126,13 @@ def _segment_end(seg: Mapping[str, Any]) -> float:
     return float(end)
 
 
-def build_marked_text(segments: list[dict[str, Any]], window_seconds: int) -> str:
+def build_marked_text(
+    segments: list[dict[str, Any]],
+    window_seconds: int,
+    *,
+    use_hours: bool | None = None,
+    label: str | None = None,
+) -> str:
     """Produce a flat text with one ``[MM:SS]`` marked line per SENTENCE.
 
     ``segments`` is a list of dicts (or any Mapping) with ``start`` and ``text``
@@ -134,6 +141,9 @@ def build_marked_text(segments: list[dict[str, Any]], window_seconds: int) -> st
     seconds of speech allowed on one line; a sentence longer than that (e.g. a
     punctuation-free auto-caption track) is split at a word boundary so the
     transcript never collapses into a single ``[00:00]`` line.
+
+    ``use_hours`` overrides the marker width (default: from the last cue);
+    ``label`` is put after each marker (``[MM:SS] label: text``).
     """
     if not segments or window_seconds <= 0:
         return ""
@@ -148,7 +158,9 @@ def build_marked_text(segments: list[dict[str, Any]], window_seconds: int) -> st
     if not cues:
         return ""
 
-    use_hours = cues[-1][0] >= 3600.0
+    if use_hours is None:
+        use_hours = cues[-1][0] >= 3600.0
+    prefix = f"{label}: " if label else ""
 
     buf: list[str] = []
     starts: list[float] = []
@@ -189,12 +201,78 @@ def build_marked_text(segments: list[dict[str, Any]], window_seconds: int) -> st
         if line:
             seconds = int(math.floor(max(line_start, 0.0)))
             marker = _format_marker(seconds, use_hours=use_hours)
-            lines.append(f"[{marker}] {line}")
+            lines.append(f"[{marker}] {prefix}{line}")
         i = end
 
     if not lines:
         return ""
     return "\n".join(lines) + "\n"
+
+
+def segments_have_speakers(segments: list[dict[str, Any]]) -> bool:
+    """True when any segment carries a diarization ``speaker`` id."""
+    return any(isinstance(s.get("speaker"), int) for s in segments)
+
+
+def speaker_display_name(speaker: int, names: Mapping[str, str] | None = None) -> str:
+    """User-given name, else ``Speaker N`` (1-based)."""
+    name = (names or {}).get(str(speaker))
+    return name if name else f"Speaker {speaker + 1}"
+
+
+def parse_speaker_names(raw: str | None) -> dict[str, str]:
+    """``Job.speaker_names_json`` -> dict; malformed reads as empty."""
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): v for k, v in data.items() if isinstance(v, str) and v}
+
+
+def build_speaker_marked_text(
+    segments: list[dict[str, Any]],
+    window_seconds: int,
+    names: Mapping[str, str] | None = None,
+) -> str:
+    """``build_marked_text`` with ``[MM:SS] Name: sentence`` lines.
+
+    Consecutive same-speaker segments form one run rendered with the usual
+    sentence/window rules, so a line never mixes two speakers. Segments
+    without a speaker (annotations) render unlabelled.
+    """
+    cues = sorted(
+        (s for s in segments if _segment_text(s)), key=_segment_start
+    )
+    if not cues or window_seconds <= 0:
+        return ""
+    use_hours = _segment_start(cues[-1]) >= 3600.0
+    out: list[str] = []
+    run: list[dict[str, Any]] = []
+    run_speaker: object = object()
+
+    def _flush() -> None:
+        if not run:
+            return
+        label = (
+            speaker_display_name(run_speaker, names)
+            if isinstance(run_speaker, int) else None
+        )
+        out.append(build_marked_text(run, window_seconds, use_hours=use_hours, label=label))
+
+    for seg in cues:
+        spk = seg.get("speaker")
+        spk = spk if isinstance(spk, int) else None
+        if run and spk != run_speaker:
+            _flush()
+            run = []
+        run_speaker = spk
+        run.append(seg)
+    _flush()
+    return "".join(out)
 
 
 def format_segments_as_marked_text(segments: list[dict[str, Any]]) -> str:

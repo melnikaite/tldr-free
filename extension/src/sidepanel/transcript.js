@@ -35,6 +35,13 @@ import {
 } from "../lib/media-frames.js";
 import { findMatches, foldQuery, foldWithMap } from "../lib/text-search.js";
 import { resolveVideoId } from "../lib/url.js";
+import {
+  SPEAKER_COLOURS,
+  sortedTurns,
+  speakerAt,
+  speakerLabel,
+  textWithSpeakers,
+} from "../lib/speakers.js";
 import { formatApproxDuration, stringifyError } from "../lib/utils.js";
 
 /** @import { JobDetails, TranscriptResponse } from "../lib/api-types.js" */
@@ -411,6 +418,7 @@ export function setJob(job) {
   _renderMissingBadge();
   _renderDiagnosticsControl();
   _syncExportButton();
+  _relabelSpeakers();
 }
 
 /**
@@ -787,6 +795,10 @@ function _renderLines(rawText) {
     })),
   ].sort((a, b) => a.start_seconds - b.start_seconds);
   let gapIdx = 0;
+  // Speaker headings: plain divs between lines, never cues.
+  const turns = sortedTurns(_job);
+  /** @type {number | null} */
+  let lastSpeaker = null;
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -805,6 +817,11 @@ function _renderLines(rawText) {
       while (gapIdx < gaps.length && gaps[gapIdx].start_seconds < sec) {
         frag.appendChild(gaps[gapIdx].build(gaps[gapIdx]));
         gapIdx++;
+      }
+      const spk = turns.length ? speakerAt(turns, sec) : null;
+      if (spk !== null && spk !== lastSpeaker) {
+        frag.appendChild(_buildSpeakerHeading(spk));
+        lastSpeaker = spk;
       }
       p.dataset.txSeconds = String(sec);
       // Make the marker clickable to seek — reuse the same click handler
@@ -854,6 +871,128 @@ function _renderLines(rawText) {
   // input shouldn't break the binary search invariant.
   _cues.sort((a, b) => a.sec - b.sec);
   _onLinesRendered();
+}
+
+// ---------------------------------------------------------------------------
+// Speaker headings + rename
+// ---------------------------------------------------------------------------
+
+/**
+ * Heading shown where the speaker changes. Not a cue: no data-tx-seconds,
+ * no .tx-line, so search / highlight / resume skip it.
+ * @param {number} id
+ * @returns {HTMLElement}
+ */
+function _buildSpeakerHeading(id) {
+  const div = document.createElement("div");
+  div.className = `tx-speaker tx-speaker--c${id % SPEAKER_COLOURS}`;
+  div.dataset.speaker = String(id);
+  div.appendChild(_buildSpeakerButton(id));
+  return div;
+}
+
+/** @param {number} id */
+function _buildSpeakerButton(id) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "tx-speaker-name";
+  btn.title = "Rename speaker";
+  btn.textContent = speakerLabel(id, _job?.speakers);
+  btn.addEventListener("click", () => {
+    const heading = btn.parentElement;
+    if (heading) _startSpeakerRename(heading, id);
+  });
+  return btn;
+}
+
+/** Refresh every heading's label in place; skips one being edited. */
+function _relabelSpeakers() {
+  if (!bodyEl) return;
+  for (const el of bodyEl.querySelectorAll(".tx-speaker[data-speaker] > button.tx-speaker-name")) {
+    const heading = /** @type {HTMLElement} */ (el.parentElement);
+    const label = speakerLabel(Number(heading.dataset.speaker), _job?.speakers);
+    if (el.textContent !== label) el.textContent = label;
+  }
+}
+
+/**
+ * Swap the heading's button for an input. Enter / blur saves, Escape
+ * cancels, empty clears the name.
+ * @param {HTMLElement} heading
+ * @param {number} id
+ */
+function _startSpeakerRename(heading, id) {
+  const btn = heading.querySelector("button.tx-speaker-name");
+  if (!btn || !_job) return;
+  heading.querySelector(".tx-speaker-error")?.remove();
+  const jobId = _job.id;
+  const current = _job.speakers?.find((s) => s.id === id)?.name ?? "";
+  const input = document.createElement("input");
+  input.type = "text";
+  input.className = "tx-speaker-input";
+  input.maxLength = 80;
+  input.value = current;
+  input.placeholder = `Speaker ${id + 1}`;
+  input.setAttribute("aria-label", "Speaker name");
+  let done = false;
+
+  /** Put a fresh button back (label from current job data). */
+  const restore = () => {
+    const fresh = _buildSpeakerButton(id);
+    input.replaceWith(fresh);
+    return fresh;
+  };
+
+  /**
+   * @param {boolean} save
+   * @param {boolean} [refocus] - false on blur, so focus stays where the user went
+   */
+  const finish = async (save, refocus = true) => {
+    if (done) return; // Enter then blur
+    done = true;
+    const name = input.value.trim();
+    if (!save || name === current.trim()) {
+      const btnBack = restore();
+      if (refocus) btnBack.focus();
+      return;
+    }
+    // Optimistic label while the request is in flight.
+    const fresh = restore();
+    fresh.textContent = name || `Speaker ${id + 1}`;
+    fresh.disabled = true;
+    try {
+      const resp = await daemon.renameSpeakers(jobId, { [String(id)]: name || null });
+      if (_job?.id !== jobId) return; // job switched meanwhile
+      _job = { ..._job, speakers: resp.speakers };
+      fresh.disabled = false;
+      if (refocus && document.activeElement === document.body) fresh.focus();
+      _relabelSpeakers();
+    } catch (err) {
+      if (_job?.id !== jobId || !fresh.isConnected) return;
+      fresh.disabled = false;
+      fresh.textContent = speakerLabel(id, _job?.speakers);
+      const note = document.createElement("span");
+      note.className = "tx-speaker-error lang-error";
+      note.setAttribute("role", "alert");
+      note.textContent = `Rename failed: ${stringifyError(err)}`;
+      heading.appendChild(note);
+    }
+  };
+
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      finish(true);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      finish(false);
+    }
+  });
+  input.addEventListener("blur", () => finish(true, false));
+  btn.replaceWith(input);
+  input.focus();
+  input.select();
 }
 
 /**
@@ -1121,7 +1260,7 @@ exportTranscriptBtn?.addEventListener("click", () => {
   if (!data || !data.text) return; // shouldn't happen — button is disabled until this is set
   const langPart = (data.language_code || _currentLang || "original").toLowerCase();
   const titlePart = _safeFilenamePart(_job.title || _job.id);
-  const blob = new Blob([data.text], { type: "text/plain" });
+  const blob = new Blob([textWithSpeakers(data.text, _job)], { type: "text/plain" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;

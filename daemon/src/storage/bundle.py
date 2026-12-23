@@ -177,6 +177,23 @@ def export_jobs(job_ids: list[str]) -> tuple[Path, int]:
     return tmp_path, len(jobs)
 
 
+def _build_speaker_names_json(raw: Any) -> str | None:
+    """Validate an imported speaker-name map; absent in older bundles."""
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    clean = {
+        str(k): v[:80] for k, v in data.items()
+        if str(k).isdigit() and isinstance(v, str) and v.strip()
+    }
+    return json.dumps(clean, ensure_ascii=False, sort_keys=True) if clean else None
+
+
 def _write_job_entry(zf: zipfile.ZipFile, job: Job) -> None:
     messages = repo.list_messages(job.id)
     translations = repo.list_done_translations(job.id)
@@ -194,6 +211,7 @@ def _write_job_entry(zf: zipfile.ZipFile, job: Job) -> None:
         "video_id": job.video_id,
         "transcript_language": job.transcript_language,
         "raw_segments_json": job.raw_segments_json,
+        "speaker_names_json": job.speaker_names_json,
         "alt_media_candidates_json": job.alt_media_candidates_json,
         "transcript_missing_seconds": job.transcript_missing_seconds,
         # Already scrubbed of cookies/transcript text at write time — see
@@ -543,6 +561,9 @@ def _import_one_job(
                 transcript_missing_seconds=payload.get("transcript_missing_seconds"),
                 diagnostics_json=payload.get("diagnostics_json"),
                 moment_findings_json=moment_findings_json,
+                speaker_names_json=_build_speaker_names_json(
+                    payload.get("speaker_names_json")
+                ),
                 messages=messages,
                 translations=translations,
             )

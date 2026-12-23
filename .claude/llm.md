@@ -223,6 +223,16 @@ flavours depending on the job:
 Page (HTML) and PDF jobs don't get `[MM:SS]` markers from the LLM in the
 first place, so the post-processing short-circuits naturally for them.
 
+### Speaker-labelled LLM input
+
+`timecodes.build_speaker_marked_text` renders `[MM:SS] Name: sentence`
+lines (default `Speaker N`, a line never mixes speakers, same rules and
+global `use_hours` as `build_marked_text`). Used for the summary input in
+runner.py and, rebuilt per question from `raw_segments_json` +
+`speaker_names_json`, by `qa._select_context` (falls back to `raw_text`).
+`summary.SPEAKER_LABELS_NOTE` is appended to the source note / QA prompt
+ONLY when labels are present; unlabelled prompts stay byte-identical.
+
 ## Whisper repetition-loop collapse
 
 Whisper-family models occasionally decode-loop over noisy/silent audio,

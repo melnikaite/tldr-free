@@ -272,6 +272,19 @@ variant), only for `#EXT-X-ENDLIST` playlists. Otherwise yt-dlp metadata
 (Whisper path, which never overwrites an EXTINF value). Never derived from
 caption/transcript timing; unknown stays null.
 
+## Speaker diarization is a bonus that never fails a job
+
+`workers/diarize.py`, on when `whisper.diarization_model` is set
+(LocalAI `POST /v1/audio/diarization`). runner.py calls it after the
+unusable-transcript check: the WHOLE file in one request (labels are only
+consistent within a request), re-encoded to low-bitrate mono opus when above
+`max_upload_mb` (skipped below 12 kbps), through the global Whisper gate.
+Any failure logs a warning and returns no turns. `assign_speakers`: largest
+overlap, else nearest turn within 2 s, else previous speaker (speech only);
+bracket annotations get none; renumbered by first appearance; fewer than 2
+speakers = nothing attached. Only `raw_segments_json` gets `"speaker"`;
+`raw_text` stays unlabelled (search, deixis, translation read it).
+
 ## Downloaded audio is per-job
 
 `runner` downloads into `<data_dir>/audio/job-<id>/` (`_job_audio_dir`),

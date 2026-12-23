@@ -126,6 +126,41 @@
  */
 
 /**
+ * One diarized speaker. ``name`` null = unnamed ("Speaker N", N = id + 1).
+ * ``JobDetails.speakers`` is [] or missing (older daemon) when unknown.
+ *
+ * @typedef {object} Speaker
+ * @property {number} id
+ * @property {string | null} name
+ * @property {number} talk_seconds
+ */
+
+/**
+ * A stretch spoken by one speaker (original audio timeline, seconds;
+ * start floored to match cue markers) — applies to every language.
+ *
+ * @typedef {object} SpeakerTurn
+ * @property {number} start_seconds
+ * @property {number} end_seconds
+ * @property {number} speaker
+ */
+
+/**
+ * Body of PATCH /jobs/{id}/speakers. Partial; null or blank clears a
+ * name (max 80 chars). Keys are speaker ids as strings.
+ *
+ * @typedef {object} SpeakerNamesUpdate
+ * @property {Record<string, string | null>} names
+ */
+
+/**
+ * Response of PATCH /jobs/{id}/speakers.
+ *
+ * @typedef {object} SpeakersResponse
+ * @property {Speaker[]} speakers
+ */
+
+/**
  * @typedef {object} LowConfidenceRange
  * @property {number} start_seconds - original audio timeline, seconds
  * @property {number} end_seconds   - original audio timeline, seconds
@@ -237,7 +272,9 @@
  *   queued_reason?: ("transcript_unavailable"|"transcript_blocked"|"network_error") | null,
  *   whisper_queue_position?: number | null,
  *   moment_findings?: MomentFinding[],
- *   view_state?: JobViewState | null
+ *   view_state?: JobViewState | null,
+ *   speakers?: Speaker[],
+ *   speaker_turns?: SpeakerTurn[]
  * }} JobDetails
  *
  * ``low_confidence_ranges`` are contiguous spans (original audio timeline,

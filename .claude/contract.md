@@ -82,6 +82,18 @@ own frame directory. Widen them only with the containment check in
 Migration v13's columns (`media_headers_json`, `media_frame_url`,
 `media_selection_json`) are kept out of the bundle, like `media_url`.
 
+## Speakers (diarization) are additive
+
+`JobDetails.speakers` (`{id, name|null, talk_seconds}`) and
+`speaker_turns` (`{start_seconds, end_seconds, speaker}`, start floored to
+whole seconds to match cue markers) are derived from the `speaker` ints in
+`raw_segments_json` + `Job.speaker_names_json`; `[]` when unknown, so no
+`DAEMON_API_VERSION` bump. `PATCH /jobs/{id}/speakers {"names": {"0": "Ann",
+"1": null}}` merges (null/blank clears; trimmed, whitespace collapsed, max
+80 chars), 404 unknown job, 422 unknown speaker id, emits the ordinary
+`updated` job event. `set_extracted` clears names (a re-run may renumber).
+Bundles carry `speaker_names_json`; older bundles simply lack it.
+
 ## View state is UI-only and quiet
 
 `job_view_state` / `page_view_state` (migration v14, `api/view_state.py`)

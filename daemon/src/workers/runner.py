@@ -36,7 +36,7 @@ from src.api.schemas import JobStatus, TranscriptSource
 from src.config import get_config
 from src.llm import degeneration, languages
 from src.llm import summary as llm_summary
-from src.workers import timecodes, transcribe, youtube
+from src.workers import diarize, timecodes, transcribe, youtube
 from src.workers.broker import (
     delta_event,
     done_event,
@@ -533,6 +533,18 @@ async def _process_one(
             )
             return
 
+        # Optional diarization: segments gain "speaker": int. raw_text stays
+        # unlabelled (search, deixis and translation read it).
+        segments = whisper_result.segments
+        if cfg.whisper.diarization_model and audio_path is not None:
+            turns = await diarize.diarize(
+                audio_path,
+                _known_duration(audio_duration) or whisper_result.duration_seconds,
+            )
+            labelled = diarize.assign_speakers(segments, turns)
+            if labelled is not None:
+                segments = labelled
+
         # Whisper's auto-detect. ``None`` if the backend doesn't report it
         # (e.g. LocalAI returns ``language: null``); we backfill from yt-dlp
         # metadata below, else the column stays null and the UI shows
@@ -576,9 +588,9 @@ async def _process_one(
         # mlx-server patch isn't applied we got a single all-encompassing
         # segment and there's no fine-grained detail to surface.
         raw_segments_json: str | None = None
-        if len(whisper_result.segments) > 1:
+        if len(segments) > 1:
             raw_segments_json = json.dumps(
-                whisper_result.segments, ensure_ascii=False, separators=(",", ":"),
+                segments, ensure_ascii=False, separators=(",", ":"),
             )
 
         # Persist raw_text + language mid-pipeline so re-subscribers can see
@@ -611,7 +623,14 @@ async def _process_one(
 
         # Summarise a tail-cleaned copy (drops Whisper's "Продолжение
         # следует…" outro hallucinations) — the stored transcript keeps them.
-        summary_input = timecodes.strip_transcript_tail_noise(raw_text)
+        has_speakers = timecodes.segments_have_speakers(segments)
+        summary_input = timecodes.strip_transcript_tail_noise(
+            timecodes.build_speaker_marked_text(
+                segments, cfg.youtube.segment_window_seconds
+            )
+            if has_speakers
+            else raw_text
+        )
         parts: list[str] = []
         # cap_markers_in_stream holds text back only long enough to resolve a
         # [MM:SS]-shaped bracket (never a whole line), capping markers as
@@ -624,6 +643,8 @@ async def _process_one(
                 title=title,
                 output_language=cfg.output.language_name,
                 from_audio_transcript=True,
+                # Only when labelled, so unlabelled calls are unchanged.
+                **({"speaker_labels": True} if has_speakers else {}),
             )
         ):
             parts.append(delta)

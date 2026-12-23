@@ -620,6 +620,13 @@ It comes out *faster*: VAD examined 45 gaps, found 35 of them speechless,
 and skipping those 35 recheck requests more than paid for the detection
 itself.
 
+Speaker diarization is a similar LocalAI-only bonus: set
+`whisper.diarization_model` to a model served at `/v1/audio/diarization`
+(e.g. `parakeet-cpp-nemotron-3-diarization`, up to 8 speakers) and the
+daemon labels who spoke when after transcription. The whole file goes out in
+one request; names can be set in the side panel and reach later Q&A answers.
+Empty (default) = off; any failure leaves the transcript unlabelled.
+
 <details>
 <summary><strong>Cloud transcription — who actually offers it</strong> (most LLM providers have no audio API at all)</summary>
 

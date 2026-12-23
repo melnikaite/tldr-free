@@ -615,6 +615,23 @@ def _migration_v14(conn: Any) -> None:  # noqa: ANN401
 
 
 # ---------------------------------------------------------------------------
+# v15 — user-given speaker names (diarization). JSON {"0": "Alice"} keyed
+# by the ``speaker`` ids stored in raw_segments_json.
+# ---------------------------------------------------------------------------
+
+
+def _migration_v15(conn: Any) -> None:  # noqa: ANN401
+    cursor = conn.cursor()
+    try:
+        cursor.execute("PRAGMA table_info(job)")
+        cols = {row[1] for row in cursor.fetchall()}
+        if "speaker_names_json" not in cols:
+            cursor.execute("ALTER TABLE job ADD COLUMN speaker_names_json TEXT")
+    finally:
+        cursor.close()
+
+
+# ---------------------------------------------------------------------------
 # Registry + runner
 # ---------------------------------------------------------------------------
 
@@ -634,6 +651,7 @@ MIGRATIONS: list[tuple[int, Migration]] = [
     (12, _migration_v12),
     (13, _migration_v13),
     (14, _migration_v14),
+    (15, _migration_v15),
 ]
 
 

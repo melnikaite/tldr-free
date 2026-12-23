@@ -263,6 +263,11 @@ class WhisperConfig(_ApiKeyConfigMixin):
     # second of audio examined — so the 600s default costs on the order of
     # 21s, comfortably affordable once per transcription unit.
     vad_max_seconds: float = 600.0
+    # Speaker diarization model served at `{base_url}/audio/diarization`
+    # (LocalAI-only extension). Empty (the default) = off. When set, the
+    # whole file is sent once after ASR and each transcript segment gets a
+    # speaker; any failure just leaves the transcript unlabelled.
+    diarization_model: str = ""
 
 
 # ISO 639-1 → English language name. Small enough to inline; covers the

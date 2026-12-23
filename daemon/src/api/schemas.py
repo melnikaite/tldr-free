@@ -296,6 +296,31 @@ class TranscriptTranslationSummary(BaseModel):
     error: str | None = None
 
 
+class SpeakerInfo(BaseModel):
+    """One diarized speaker: id as in raw_segments_json, user-given name
+    (None = default "Speaker N"), total talk time."""
+    id: int
+    name: str | None = None
+    talk_seconds: float
+
+
+class SpeakerTurn(BaseModel):
+    """Consecutive same-speaker segments merged; start floored to whole
+    seconds so it lines up with transcript cue markers."""
+    start_seconds: float
+    end_seconds: float
+    speaker: int
+
+
+class SpeakerNamesUpdate(BaseModel):
+    """PATCH /jobs/{id}/speakers body: partial merge; null/blank clears."""
+    names: dict[str, str | None]
+
+
+class SpeakersResponse(BaseModel):
+    speakers: list[SpeakerInfo]
+
+
 class LowConfidenceRange(BaseModel):
     """A contiguous span, merged from one or more segments in
     ``raw_segments_json`` that were flagged ``"low_confidence": True`` (see
@@ -441,6 +466,9 @@ class JobDetails(JobSummary):
     # ``raw_segments_json``, which we don't want to do for every row in a
     # job list.
     low_confidence_ranges: list[LowConfidenceRange] = []
+    # Diarization (whisper.diarization_model): [] when unknown.
+    speakers: list[SpeakerInfo] = []
+    speaker_turns: list[SpeakerTurn] = []
     # Contiguous spans (original audio timeline, seconds) where Whisper's
     # coverage recheck couldn't resolve a stretch AND the first pass had
     # nothing at all for it — a genuine hole, as opposed to

@@ -148,6 +148,7 @@ def insert_imported_job(
     transcript_missing_seconds: float | None = None,
     diagnostics_json: str | None = None,
     moment_findings_json: str | None = None,
+    speaker_names_json: str | None = None,
 ) -> Job:
     """Insert a fully-formed Job (plus its Messages + TranscriptTranslations)
     as one atomic transaction — used by ``storage.bundle`` when importing an
@@ -255,6 +256,7 @@ def insert_imported_job(
         transcript_missing_seconds=transcript_missing_seconds,
         diagnostics_json=diagnostics_json,
         moment_findings_json=moment_findings_json,
+        speaker_names_json=speaker_names_json,
     )
     with session_scope() as session:
         session.add(job)
@@ -457,11 +459,28 @@ def set_extracted(
             job.transcript_language = transcript_language
         if raw_segments_json is not None:
             job.raw_segments_json = raw_segments_json
+        # A new transcript may number speakers differently.
+        job.speaker_names_json = None
         if transcript_missing_seconds is not _UNSET:
             job.transcript_missing_seconds = transcript_missing_seconds
         if diagnostics_json is not None:
             job.diagnostics_json = diagnostics_json
         job.updated_at = now
+        session.add(job)
+    _emit_updated(job_id)
+
+
+def set_speaker_names(job_id: str, names: dict[str, str]) -> None:
+    """Replace the job's speaker-name map (empty dict clears it). Does not
+    bump ``updated_at`` (Library sort order); emits ``updated`` so other
+    open surfaces refetch."""
+    with session_scope() as session:
+        job = session.get(Job, job_id)
+        if job is None:
+            raise KeyError(f"Job {job_id} not found")
+        job.speaker_names_json = (
+            json.dumps(names, ensure_ascii=False, sort_keys=True) if names else None
+        )
         session.add(job)
     _emit_updated(job_id)
 

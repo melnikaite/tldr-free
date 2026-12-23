@@ -1087,3 +1087,85 @@ async def test_runner_media_annotation_only_transcript_falls_back_to_page_text(
     # Audio downloaded and "transcribed" (just produced garbage) -> cleaned
     # up like any other completed job.
     assert not audio_file.exists()
+
+
+async def _run_with_diarization(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    fake_segments: list[dict[str, Any]],
+    turns: Any,
+) -> tuple[_FakeRepo, list[dict[str, Any]]]:
+    job = _FakeJob(id="jobd", url="https://www.youtube.com/watch?v=xxxxxxxxxxx")
+    fake_repo = _FakeRepo({"jobd": job})
+    audio_file = tmp_path / "fake.opus"
+    audio_file.write_bytes(b"\x00" * 32)
+
+    async def fake_download_audio(**_k: Any) -> tuple[Path, float | None]:
+        return audio_file, 90.0
+
+    async def fake_transcribe_audio(audio_path: Path, **_k: object):
+        from src.workers.transcribe import TranscribeResult
+        return TranscribeResult(segments=fake_segments, language="en", duration_seconds=90.0)
+
+    calls: list[dict[str, Any]] = []
+
+    async def fake_stream_summarize(text: str, **kwargs: Any):
+        calls.append({"text": text, **kwargs})
+        yield "## Summary\n\n[00:00] ok."
+
+    async def fake_metadata(**_k: Any) -> dict[str, Any]:
+        return {"title": "T", "language": "en", "extractor": "youtube"}
+
+    async def fake_diarize(path: Path, duration: float | None) -> Any:
+        if isinstance(turns, Exception):
+            raise turns
+        return turns
+
+    cfg = runner_mod.get_config()
+    monkeypatch.setattr(cfg.whisper, "diarization_model", "diar")
+    monkeypatch.setattr(runner_mod.youtube, "download_audio", fake_download_audio)
+    monkeypatch.setattr(runner_mod.transcribe, "transcribe_audio", fake_transcribe_audio)
+    monkeypatch.setattr(runner_mod.youtube, "fetch_video_metadata", fake_metadata)
+    monkeypatch.setattr(runner_mod.llm_summary, "stream_summarize", fake_stream_summarize)
+    monkeypatch.setattr(runner_mod.diarize, "diarize", fake_diarize)
+    monkeypatch.setattr(runner_mod, "_audio_dir", lambda: tmp_path)
+
+    q = WhisperQueue()
+    await q.put(WhisperTask(job_id="jobd", url=job.url, cookies=[]))
+    worker = asyncio.create_task(runner_mod.whisper_worker(q, fake_repo))
+    await _wait_until(lambda: bool(fake_repo.done_calls) or bool(fake_repo.failed_calls))
+    worker.cancel()
+    await asyncio.gather(worker, return_exceptions=True)
+    return fake_repo, calls
+
+
+@pytest.mark.asyncio
+async def test_runner_attaches_speakers_and_labels_summary_input(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_segments: list[dict[str, Any]]
+) -> None:
+    import json
+
+    from src.workers.diarize import Turn
+
+    turns = [Turn(0, 10, "SPEAKER_01"), Turn(28, 70, "SPEAKER_00")]
+    fake_repo, calls = await _run_with_diarization(monkeypatch, tmp_path, fake_segments, turns)
+    assert fake_repo.failed_calls == []
+    done = fake_repo.done_calls[0]
+    segs = json.loads(done["raw_segments_json"])
+    assert [s["speaker"] for s in segs] == [0, 1, 1]
+    assert "Speaker" not in done["raw_text"]
+    assert "[00:00] Speaker 1: First chunk." in calls[0]["text"]
+    assert "[00:30] Speaker 2: Second chunk." in calls[0]["text"]
+    assert calls[0]["speaker_labels"] is True
+
+
+@pytest.mark.asyncio
+async def test_runner_without_turns_is_unchanged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_segments: list[dict[str, Any]]
+) -> None:
+    fake_repo, calls = await _run_with_diarization(monkeypatch, tmp_path, fake_segments, [])
+    assert fake_repo.failed_calls == []
+    done = fake_repo.done_calls[0]
+    assert "speaker" not in done["raw_segments_json"]
+    assert "speaker_labels" not in calls[0]
+    assert calls[0]["text"] == done["raw_text"]

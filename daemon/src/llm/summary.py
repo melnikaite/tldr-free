@@ -132,8 +132,19 @@ def _safe_title(title: str | None) -> str:
     return title.strip() if title and title.strip() else ""
 
 
-def _source_note(*, from_audio_transcript: bool) -> str:
-    return _TRANSCRIPT_SOURCE_NOTE if from_audio_transcript else _DOCUMENT_SOURCE_NOTE
+# Appended only when transcript lines carry speaker labels, so prompts for
+# unlabelled material stay byte-identical.
+SPEAKER_LABELS_NOTE = (
+    "Lines are prefixed with the speaker (\"[MM:SS] Name: ...\"), labelled "
+    "automatically. Attribute statements to people when it helps. If a "
+    "speaker clearly introduces themself, use their real name instead of "
+    "\"Speaker N\"; never invent names."
+)
+
+
+def _source_note(*, from_audio_transcript: bool, speaker_labels: bool = False) -> str:
+    note = _TRANSCRIPT_SOURCE_NOTE if from_audio_transcript else _DOCUMENT_SOURCE_NOTE
+    return f"{note}\n\n{SPEAKER_LABELS_NOTE}" if speaker_labels else note
 
 
 def _build_single_pass_prompt(
@@ -317,6 +328,7 @@ async def stream_summarize(
     title: str | None,
     output_language: str,
     from_audio_transcript: bool = False,
+    speaker_labels: bool = False,
 ) -> AsyncIterator[str]:
     """Stream a summary of ``text`` token by token.
 
@@ -342,7 +354,9 @@ async def stream_summarize(
     if not text or not text.strip():
         return
 
-    note = _source_note(from_audio_transcript=from_audio_transcript)
+    note = _source_note(
+        from_audio_transcript=from_audio_transcript, speaker_labels=speaker_labels
+    )
     threshold = get_config().llm.single_pass_token_limit
     if count_tokens(text) < threshold:
         async for delta in _stream_single_pass(

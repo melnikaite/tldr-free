@@ -20,6 +20,8 @@
  *   MomentsListResponse,
  *   JobViewState,
  *   JobViewStateUpdate,
+ *   SpeakerNamesUpdate,
+ *   SpeakersResponse,
  *   PageViewState
  * } from "./api-types.js" */
 
@@ -352,6 +354,20 @@ export const daemon = {
    * @returns {Promise<MessagesListResponse>}
    */
   listMessages: (id) => request(`/jobs/${id}/messages`),
+
+  /**
+   * Rename speakers of job ``id``; null/blank clears a name. The daemon
+   * publishes the ordinary job event afterwards.
+   *
+   * @param {string} id
+   * @param {Record<string, string | null>} names - speaker id -> name
+   * @returns {Promise<SpeakersResponse>}
+   */
+  renameSpeakers: (id, names) =>
+    request(`/jobs/${encodeURIComponent(id)}/speakers`, {
+      method: "PATCH",
+      body: JSON.stringify(/** @type {SpeakerNamesUpdate} */ ({ names })),
+    }),
 
   /**
    * Merge a partial view-state update into job ``id`` (side panel's

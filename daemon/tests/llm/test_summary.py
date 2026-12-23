@@ -415,3 +415,12 @@ async def test_chunk_prompt_carries_source_dependent_rule(
     else:
         assert "NEVER add a" in prompt
         assert "MUST begin with a" not in prompt
+
+
+def test_speaker_note_only_when_labelled() -> None:
+    from src.llm import summary as summary_mod
+
+    plain = summary_mod._source_note(from_audio_transcript=True)
+    assert plain == summary_mod._TRANSCRIPT_SOURCE_NOTE
+    labelled = summary_mod._source_note(from_audio_transcript=True, speaker_labels=True)
+    assert labelled.startswith(plain) and "never invent names" in labelled

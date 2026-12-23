@@ -17,6 +17,7 @@ import binascii
 import contextlib
 import json
 import logging
+import math
 import os
 import tempfile
 from datetime import UTC, datetime
@@ -53,6 +54,10 @@ from src.api.schemas import (
     MomentFinding,
     MomentsListResponse,
     NonSpeechRange,
+    SpeakerInfo,
+    SpeakerNamesUpdate,
+    SpeakersResponse,
+    SpeakerTurn,
     TranscriptSource,
 )
 from src.api.schemas import (
@@ -222,6 +227,67 @@ def _derive_low_confidence_ranges(raw_segments_json: str | None) -> list[LowConf
         else:
             ranges.append([start, end])
     return [LowConfidenceRange(start_seconds=r[0], end_seconds=r[1]) for r in ranges]
+
+
+def _speaker_segments(raw_segments_json: str | None) -> list[dict[str, Any]]:
+    """Segments carrying an int ``speaker``; [] when none / malformed."""
+    if not raw_segments_json:
+        return []
+    try:
+        segments = json.loads(raw_segments_json)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(segments, list):
+        return []
+    out = []
+    for seg in segments:
+        if isinstance(seg, dict) and isinstance(seg.get("speaker"), int):
+            try:
+                start = float(seg.get("start", 0.0))
+                end = max(start, float(seg.get("end", start)))
+            except (TypeError, ValueError):
+                continue
+            out.append({"start": start, "end": end, "speaker": seg["speaker"]})
+    out.sort(key=lambda s: s["start"])
+    return out
+
+
+def _derive_speakers(job: Any) -> list[SpeakerInfo]:
+    segs = _speaker_segments(getattr(job, "raw_segments_json", None))
+    if not segs:
+        return []
+    names = timecodes.parse_speaker_names(getattr(job, "speaker_names_json", None))
+    talk: dict[int, float] = {}
+    for seg in segs:
+        talk[seg["speaker"]] = talk.get(seg["speaker"], 0.0) + seg["end"] - seg["start"]
+    return [
+        SpeakerInfo(id=i, name=names.get(str(i)), talk_seconds=round(talk[i], 1))
+        for i in sorted(talk)
+    ]
+
+
+def _derive_speaker_turns(raw_segments_json: str | None) -> list[SpeakerTurn]:
+    turns: list[SpeakerTurn] = []
+    for seg in _speaker_segments(raw_segments_json):
+        if turns and turns[-1].speaker == seg["speaker"]:
+            turns[-1].end_seconds = max(turns[-1].end_seconds, seg["end"])
+            continue
+        turns.append(SpeakerTurn(
+            start_seconds=float(math.floor(seg["start"])),
+            end_seconds=seg["end"],
+            speaker=seg["speaker"],
+        ))
+    return turns
+
+
+def _clean_speaker_name(value: str | None) -> str | None:
+    if value is None:
+        return None
+    name = " ".join(value.split())[:_SPEAKER_NAME_MAX].strip()
+    return name or None
+
+
+_SPEAKER_NAME_MAX = 80
 
 
 def _derive_missing_ranges(diagnostics_json: str | None) -> list[MissingRange]:
@@ -443,6 +509,8 @@ def _to_details(job: Any) -> JobDetails:
         low_confidence_ranges=_derive_low_confidence_ranges(
             getattr(job, "raw_segments_json", None)
         ),
+        speakers=_derive_speakers(job),
+        speaker_turns=_derive_speaker_turns(getattr(job, "raw_segments_json", None)),
         missing_ranges=_derive_missing_ranges(getattr(job, "diagnostics_json", None)),
         non_speech_ranges=_derive_non_speech_ranges(getattr(job, "diagnostics_json", None)),
         alt_media_candidates=alt_candidates,
@@ -1080,6 +1148,30 @@ def list_moments(job_id: str) -> MomentsListResponse:
         if c.category != DeixisCategory.EXTERNAL
     ]
     return MomentsListResponse(items=items)
+
+
+@router.patch("/{job_id}/speakers", response_model=SpeakersResponse)
+async def update_speaker_names(job_id: str, req: SpeakerNamesUpdate) -> SpeakersResponse:
+    """Merge user-given speaker names; null/blank clears a name."""
+    job = repo.get_job(job_id)
+    if job is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"job {job_id} not found")
+    known = {str(s.id) for s in _derive_speakers(job)}
+    unknown = sorted(k for k in req.names if k not in known)
+    if unknown:
+        raise HTTPException(
+            422, f"unknown speaker id(s): {', '.join(unknown)}"
+        )
+    names = timecodes.parse_speaker_names(getattr(job, "speaker_names_json", None))
+    for key, value in req.names.items():
+        cleaned = _clean_speaker_name(value)
+        if cleaned is None:
+            names.pop(key, None)
+        else:
+            names[key] = cleaned
+    repo.set_speaker_names(job_id, names)
+    updated = repo.get_job(job_id)
+    return SpeakersResponse(speakers=_derive_speakers(updated) if updated else [])
 
 
 # Category -> section download resolution for the on-demand frame fetch.

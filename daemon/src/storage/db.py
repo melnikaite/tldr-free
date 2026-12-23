@@ -104,6 +104,9 @@ class Job(SQLModel, table=True):
     # legacy jobs created before this column existed and for non-timed
     # jobs (PAGE / PDF) where there's no segment structure.
     raw_segments_json: str | None = None
+    # User-given speaker names, JSON {"0": "Alice"} keyed by the
+    # ``speaker`` ids in raw_segments_json (migration v15).
+    speaker_names_json: str | None = None
     # Other playable media sources the extension's scanner discovered on
     # the page at job-creation time, JSON-encoded as
     # ``[{"media_url": "...", "kind": "video"|"audio"|"iframe",
