@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from src.api import ai, diagnostics, events, health, jobs, workers
+from src.api import ai, diagnostics, events, health, jobs, view_state, workers
 from src.api import config as config_api
 from src.config import DAEMON_VERSION, get_config
 from src.logging_setup import configure_logging
@@ -116,3 +116,4 @@ app.include_router(workers.router)
 app.include_router(health.router)
 app.include_router(config_api.router)
 app.include_router(diagnostics.router)
+app.include_router(view_state.router)

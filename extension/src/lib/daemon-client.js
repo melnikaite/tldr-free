@@ -17,14 +17,21 @@
  *   JobListResponse,
  *   JobStatus,
  *   MessagesListResponse,
- *   MomentsListResponse
+ *   MomentsListResponse,
+ *   JobViewState,
+ *   JobViewStateUpdate,
+ *   PageViewState
  * } from "./api-types.js" */
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:8765";
 
+/** Last resolved base URL — lets a page-hide flush fire its fetch synchronously. */
+let _baseUrlCache = /** @type {string | null} */ (null);
+
 async function getBaseUrl() {
   const stored = await chrome.storage.local.get("daemonUrl");
-  return stored.daemonUrl || DEFAULT_BASE_URL;
+  _baseUrlCache = stored.daemonUrl || DEFAULT_BASE_URL;
+  return _baseUrlCache;
 }
 
 async function request(path, init) {
@@ -345,6 +352,49 @@ export const daemon = {
    * @returns {Promise<MessagesListResponse>}
    */
   listMessages: (id) => request(`/jobs/${id}/messages`),
+
+  /**
+   * Merge a partial view-state update into job ``id`` (side panel's
+   * "where the reader left it"). ``keepalive`` is for flushes while the
+   * panel hides / unloads: the fetch is started synchronously (cached base
+   * URL) so it survives the document going away.
+   *
+   * @param {string} id
+   * @param {JobViewStateUpdate} patch
+   * @param {{ keepalive?: boolean }} [opts]
+   * @returns {Promise<JobViewState | undefined>}
+   */
+  patchViewState: (id, patch, opts = {}) => {
+    const init = {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+      headers: { "Content-Type": "application/json" },
+      keepalive: !!opts.keepalive,
+    };
+    const path = `/jobs/${encodeURIComponent(id)}/view-state`;
+    if (opts.keepalive && _baseUrlCache) {
+      return fetch(`${_baseUrlCache}${path}`, init).then(() => undefined);
+    }
+    return request(path, init);
+  },
+
+  /**
+   * Job last shown in the side panel for a page URL (null = none).
+   * @param {string} url
+   * @param {{ signal?: AbortSignal }} [opts]
+   * @returns {Promise<PageViewState>}
+   */
+  getPageViewState: (url, opts = {}) =>
+    request(`/view-state/page?url=${encodeURIComponent(url)}`, { signal: opts.signal }),
+
+  /**
+   * Remember (``jobId`` null: forget) the job shown for a page URL.
+   * @param {string} url
+   * @param {string | null} jobId
+   * @returns {Promise<PageViewState>}
+   */
+  putPageViewState: (url, jobId) =>
+    request("/view-state/page", { method: "PUT", body: JSON.stringify({ url, job_id: jobId }) }),
 
   /**
    * The deixis moments for a job — feeds the summary's on-demand "look"

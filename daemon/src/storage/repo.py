@@ -35,7 +35,14 @@ from sqlalchemy import exists, func, or_
 from sqlalchemy.orm import defer
 from sqlmodel import select
 
-from src.storage.db import Job, Message, session_scope, utcnow
+from src.storage.db import (
+    Job,
+    JobViewState,
+    Message,
+    PageViewState,
+    session_scope,
+    utcnow,
+)
 
 log = logging.getLogger(__name__)
 
@@ -930,6 +937,7 @@ def delete_job(job_id: str) -> bool:
         if job is None:
             return False
         cached_audio = job.audio_path
+        _delete_view_state_rows(session, job_id)
         session.delete(job)
     if cached_audio:
         _remove_cached_audio(cached_audio, job_id)
@@ -1038,6 +1046,126 @@ def list_messages(job_id: str) -> list[Message]:
 
 
 # ---------------------------------------------------------------------------
+# Side-panel view state (migration v14)
+#
+# Written by the side panel to restore where the reader left an item. These
+# helpers deliberately never touch ``Job.updated_at`` (the Library sorts by
+# it) and never publish a job_event: two side panels in two windows must not
+# live-react to each other's scrolling, and the Library has nothing to show.
+# ---------------------------------------------------------------------------
+
+VIEW_STATE_FIELDS: tuple[str, ...] = (
+    "active_tab",
+    "summary_scroll",
+    "transcript_scroll",
+    "playback_seconds",
+)
+
+
+def _delete_view_state_rows(session: Any, job_id: str) -> None:  # noqa: ANN401
+    """Drop a job's view state and every page that remembers it.
+
+    Explicit (FK ``ON DELETE CASCADE`` covers it too) so deletion does not
+    depend on the foreign_keys pragma — same reasoning as Message rows.
+    """
+    session.exec(
+        JobViewState.__table__.delete().where(JobViewState.job_id == job_id)  # type: ignore[attr-defined]
+    )
+    session.exec(
+        PageViewState.__table__.delete().where(PageViewState.job_id == job_id)  # type: ignore[attr-defined]
+    )
+
+
+def _load_anchor(raw: str | None) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _view_state_dict(row: JobViewState) -> dict[str, Any]:
+    return {
+        "active_tab": row.active_tab,
+        "summary_scroll": _load_anchor(row.summary_scroll_json),
+        "transcript_scroll": _load_anchor(row.transcript_scroll_json),
+        "playback_seconds": row.playback_seconds,
+        "updated_at": row.updated_at,
+    }
+
+
+def get_view_state(job_id: str) -> dict[str, Any] | None:
+    """The job's saved view state, or None when nothing was saved yet."""
+    with session_scope() as session:
+        row = session.get(JobViewState, job_id)
+        return _view_state_dict(row) if row is not None else None
+
+
+def update_view_state(job_id: str, changes: dict[str, Any]) -> dict[str, Any] | None:
+    """Merge ``changes`` into the job's view state; return the result.
+
+    Only keys present in ``changes`` are written (an explicit ``None``
+    clears that field); absent keys keep their stored value. Returns None
+    when the job does not exist. Unknown keys raise ValueError.
+    """
+    unknown = set(changes) - set(VIEW_STATE_FIELDS)
+    if unknown:
+        raise ValueError(f"unknown view-state fields: {sorted(unknown)}")
+    with session_scope() as session:
+        if session.get(Job, job_id) is None:
+            return None
+        row = session.get(JobViewState, job_id)
+        if row is None:
+            row = JobViewState(job_id=job_id)
+            session.add(row)
+        if "active_tab" in changes:
+            row.active_tab = changes["active_tab"]
+        for key in ("summary_scroll", "transcript_scroll"):
+            if key in changes:
+                value = changes[key]
+                setattr(
+                    row,
+                    f"{key}_json",
+                    json.dumps(value, separators=(",", ":")) if value is not None else None,
+                )
+        if "playback_seconds" in changes:
+            row.playback_seconds = changes["playback_seconds"]
+        row.updated_at = utcnow()
+        session.flush()
+        return _view_state_dict(row)
+
+
+def get_page_view_state(page_url: str) -> str | None:
+    """Job id last shown in the side panel for ``page_url`` (None = default)."""
+    with session_scope() as session:
+        row = session.get(PageViewState, page_url)
+        return row.job_id if row is not None else None
+
+
+def set_page_view_state(page_url: str, job_id: str | None) -> bool:
+    """Remember (or with ``job_id=None`` forget) the job shown for a page.
+
+    Returns False when ``job_id`` names a job that does not exist.
+    """
+    with session_scope() as session:
+        row = session.get(PageViewState, page_url)
+        if job_id is None:
+            if row is not None:
+                session.delete(row)
+            return True
+        if session.get(Job, job_id) is None:
+            return False
+        if row is None:
+            session.add(PageViewState(page_url=page_url, job_id=job_id, updated_at=utcnow()))
+        else:
+            row.job_id = job_id
+            row.updated_at = utcnow()
+        return True
+
+
+# ---------------------------------------------------------------------------
 # Retention
 # ---------------------------------------------------------------------------
 
@@ -1080,6 +1208,7 @@ def delete_jobs_older_than(cutoff: datetime) -> int:
                 session.exec(
                     Message.__table__.delete().where(Message.job_id == job_id)  # type: ignore[attr-defined]
                 )
+                _delete_view_state_rows(session, job_id)
                 session.delete(job)
     for path, owner_id in cached_audio:
         _remove_cached_audio(path, owner_id)
@@ -1098,6 +1227,8 @@ __all__ = [
     "find_pending_for_restart",
     "generate_job_id",
     "get_job",
+    "get_page_view_state",
+    "get_view_state",
     "insert_imported_job",
     "list_done_translations",
     "list_jobs",
@@ -1107,5 +1238,7 @@ __all__ = [
     "reset_for_retry",
     "set_audio",
     "set_extracted",
+    "set_page_view_state",
     "update_status",
+    "update_view_state",
 ]

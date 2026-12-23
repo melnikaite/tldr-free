@@ -29,6 +29,7 @@
  * @property {boolean} captionsBound overlay exists and is bound to this element
  * @property {boolean} matches      duration falls inside the expected range
  * @property {string} frameUrl      location.href of the reporting frame
+ * @property {string} [mediaId]     per-element token (new element / page load = new id)
  */
 
 /**
@@ -309,7 +310,16 @@ export function probeMedia(range) {
   for (const m of els) if (m !== best.el) m.removeAttribute(ATTR);
   best.el.setAttribute(ATTR, "");
   const st = /** @type {any} */ (window).__tldrCaptions;
+  // Identity of this element across probes: a page reload or a player that
+  // swaps its <video> gets a new one (side panel's one-shot resume).
+  const MID = "data-tldr-mid";
+  let mid = best.el.getAttribute(MID);
+  if (!mid) {
+    mid = Math.random().toString(36).slice(2, 10);
+    best.el.setAttribute(MID, mid);
+  }
   return {
+    mediaId: mid,
     duration: best.duration,
     area: best.area,
     paused: best.paused,

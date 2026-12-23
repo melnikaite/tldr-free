@@ -367,6 +367,50 @@ class NonSpeechRange(BaseModel):
     end_seconds: float
 
 
+class ScrollAnchor(BaseModel):
+    """Layout-independent scroll position of one side-panel tab.
+
+    ``key`` names the element the viewport top sits in — a transcript
+    segment's start second, a summary block / chat bubble index, "end"
+    (scrolled to the very bottom) or "" (above the first element) — and
+    ``offset`` is how far into that element the viewport top sits, as a
+    fraction of its height (absolute CSS px when ``key`` is "").
+    ``ratio`` (scrollTop / scrollable height) is the fallback when the
+    element can't be found any more. Produced and consumed only by the
+    extension (lib/view-state.js); the daemon stores it verbatim.
+    """
+    key: str = Field(max_length=64)
+    offset: float = Field(ge=-100_000, le=100_000)
+    ratio: float = Field(ge=0, le=1)
+
+
+class JobViewState(BaseModel):
+    """Where the side panel's reader left a job (GET/PATCH /jobs/{id}/view-state)."""
+    active_tab: Literal["summary", "transcript"] | None = None
+    summary_scroll: ScrollAnchor | None = None
+    transcript_scroll: ScrollAnchor | None = None
+    # Last playback position of the job's media on its page, seconds.
+    playback_seconds: float | None = None
+    updated_at: datetime | None = None
+
+
+class JobViewStateUpdate(BaseModel):
+    """Partial update: only fields present in the body are written; an
+    explicit ``null`` clears that field."""
+    active_tab: Literal["summary", "transcript"] | None = None
+    summary_scroll: ScrollAnchor | None = None
+    transcript_scroll: ScrollAnchor | None = None
+    playback_seconds: float | None = Field(default=None, ge=0, le=7 * 24 * 3600)
+
+
+class PageViewState(BaseModel):
+    """Job last shown in the side panel for a page (GET/PUT /view-state/page).
+
+    ``job_id`` null = nothing remembered (show the page's own job)."""
+    url: str = Field(min_length=1, max_length=4096)
+    job_id: str | None = None
+
+
 class JobDetails(JobSummary):
     """Full job with summary_md and partial_summary for reconnect replay."""
     summary_md: str | None
@@ -454,6 +498,8 @@ class JobDetails(JobSummary):
     # workers/pipeline.py's frame-analysis step BEFORE summarization, so
     # it's already present by the time the job reaches "done".
     moment_findings: list[MomentFinding] = []
+    # Where the side panel's reader left this job (null = never saved).
+    view_state: JobViewState | None = None
 
 
 class JobListResponse(BaseModel):

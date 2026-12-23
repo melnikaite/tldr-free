@@ -96,7 +96,9 @@ probe/seek/captions (`probeTab`/`seekTab`/`installCaptionsInTab` take
 preferred `frameIds`, falling back to all frames) and the expected-duration
 fallback all use it — so an embed's kind=youtube job seeks inside the
 iframe instead of navigating to youtube.com. The selected chip is remembered
-per tabId in memory and restored after a tab switch. Before a timecode click
+per tabId in memory and restored after a tab switch; the reader's explicit
+chip click is also persisted per page URL in the daemon (see "Restoring
+where the reader left off") so a reopened page lands on that video's job. Before a timecode click
 seeks the stored tabId, `_verifiedMediaTargetTab` re-checks that the tab
 still shows the chip's page (`sameMediaPage`) and, when a duration is known,
 that its main media still matches it; otherwise it falls back to `_findTab`
@@ -571,6 +573,53 @@ Transcript tab with the query prefilled; it is applied after the lazy
 transcript render. Ignored for page / pdf jobs. Storage rather than the
 `job-created` message because the panel is often not open yet when the
 library writes — storage is what a freshly opened panel reads on boot.
+
+## Restoring where the reader left off
+
+No buttons: the panel restores by itself after a tab switch, panel
+close/reopen, page reload or browser restart. State lives in the daemon
+(migration v14), not chrome.storage, and dies with the job:
+
+- per job (`PATCH /jobs/{id}/view-state`, read back inline as
+  `JobDetails.view_state`): active tab, one scroll anchor per tab, last
+  playback position;
+- per page URL (`GET/PUT /view-state/page`): the job last chosen by a chip
+  click (null = the page itself). `bootstrap` (only when the session state is
+  the tab-sync record for this page, no Library hand-over) and set-active-tab
+  phase 2 load it instead of the page job.
+
+Glue in `sidepanel/resume.js`, pure decisions in `lib/view-state.js`
+(tests: `tests/view-state.test.mjs`).
+
+- **Scroll anchors**, not pixels: the element the viewport top sits in
+  (transcript: line start second; summary: `h<i>` title-area child, `s<i>`
+  text block with inserted frame rows skipped, `c<i>` chat bubble) + offset as
+  a fraction of its height, ratio as fallback, `end` = at the bottom. A
+  restore waits for the element (lazy transcript, late chat history), keeps
+  re-applying for 2.5 s through layout shifts, and is cancelled by any
+  wheel/touch/mouse/key input, a tab click, the transcript following the
+  playing line, or a Library search hand-over. Jobs not `done` are never
+  restored. While a transcript restore runs, `transcript.holdForcedScroll`
+  keeps `_renderLines` from arming `_scrollOnNextHighlight`.
+- **Recording**: `_scrollTopForSwitch` calls `resume.detach()` first (flush +
+  stop recording) so the jump to the top is never saved; `setActiveJob`
+  attaches the new job and switches to its saved tab (instead of the old
+  forced Summary). Scroll/tab writes debounced 1 s; flushed with fetch
+  `keepalive` on visibilitychange-hidden/pagehide. Errors are swallowed.
+  Only user tab clicks/Cmd+F are saved as the active tab.
+- **Playback**: samples come from the transcript's 500 ms poll, or from the
+  chip poll tick (`transcript.sampleSourceMedia`, Summary tab) — no extra
+  timer, so nothing is recorded while the panel is hidden. Only media whose
+  duration matches the job counts. A drop below 10 s never overwrites the
+  saved minute unless the media then plays 8 s continuously (a broken player
+  resetting to 0:00 vs. really watching from the start); the last 15 s / 97 %
+  clears it. Saved every ≥5 s while playing, immediately while paused.
+- **Resume**: per media element (`probeMedia` tags it `data-tldr-mid`), the
+  first matching sample decides once: seek (no play) to the saved position
+  if it is > 10 s, the media sits < 3 s, and neither page nor frame URL has
+  `t=`/`start=`/`time_continue=`/`#t=`. An ad (non-matching) defers the
+  decision; a player already past 3 s (YouTube resuming by itself) is left
+  alone; the reader seeking back to 0 afterwards is never re-seeked.
 
 ## State (chrome.storage)
 

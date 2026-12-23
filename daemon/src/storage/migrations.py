@@ -565,6 +565,56 @@ def _migration_v13(conn: Any) -> None:  # noqa: ANN401
 
 
 # ---------------------------------------------------------------------------
+# v14 — side-panel view state (where the reader left each item).
+#
+# ``job_view_state``: one row per job — last active tab (summary|transcript),
+# a scroll anchor per tab (JSON, see ``api.schemas.ScrollAnchor``) and the
+# last playback position of the job's media in seconds. Written by the side
+# panel only; never touches ``job.updated_at`` (the Library sorts by it) and
+# publishes no events.
+#
+# ``page_view_state``: per normalized page URL, the job last shown for it
+# (the page job itself or one of its video chips' jobs), so reopening a page
+# lands on the video the reader was watching.
+#
+# Both cascade-delete with the job they reference (repo.delete_job also
+# deletes them explicitly, matching how Message rows are handled).
+# ---------------------------------------------------------------------------
+
+_V14_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS job_view_state (
+        job_id TEXT PRIMARY KEY,
+        active_tab TEXT,
+        summary_scroll_json TEXT,
+        transcript_scroll_json TEXT,
+        playback_seconds REAL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (job_id) REFERENCES job(id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS page_view_state (
+        page_url TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (job_id) REFERENCES job(id) ON DELETE CASCADE
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS ix_page_view_state_job_id ON page_view_state (job_id)",
+)
+
+
+def _migration_v14(conn: Any) -> None:  # noqa: ANN401
+    cursor = conn.cursor()
+    try:
+        for stmt in _V14_STATEMENTS:
+            cursor.execute(stmt)
+    finally:
+        cursor.close()
+
+
+# ---------------------------------------------------------------------------
 # Registry + runner
 # ---------------------------------------------------------------------------
 
@@ -583,6 +633,7 @@ MIGRATIONS: list[tuple[int, Migration]] = [
     (11, _migration_v11),
     (12, _migration_v12),
     (13, _migration_v13),
+    (14, _migration_v14),
 ]
 
 

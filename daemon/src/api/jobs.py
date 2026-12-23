@@ -25,6 +25,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse, JSONResponse
+from pydantic import ValidationError
 from starlette.background import BackgroundTask
 
 from src.api.schemas import (
@@ -44,6 +45,7 @@ from src.api.schemas import (
     JobListResponse,
     JobStatus,
     JobSummary,
+    JobViewState,
     LowConfidenceRange,
     MediaSelection,
     MessagesListResponse,
@@ -448,7 +450,24 @@ def _to_details(job: Any) -> JobDetails:
         queued_reason=getattr(job, "queued_reason", None),
         whisper_queue_position=get_queue().position(job.id),
         moment_findings=_derive_moment_findings(getattr(job, "moment_findings_json", None)),
+        view_state=_view_state_model(repo.get_view_state(job.id)),
     )
+
+
+def _view_state_model(raw: dict[str, Any] | None) -> JobViewState | None:
+    """Stored view state → API model; a malformed stored anchor reads as
+    "no anchor" rather than failing the whole JobDetails response."""
+    if raw is None:
+        return None
+    try:
+        return JobViewState.model_validate(raw)
+    except ValidationError:
+        log.warning("api: malformed view state dropped")
+        return JobViewState(
+            active_tab=raw.get("active_tab") if raw.get("active_tab") in ("summary", "transcript") else None,
+            playback_seconds=raw.get("playback_seconds"),
+            updated_at=raw.get("updated_at"),
+        )
 
 
 def _parse_frame_refs(raw: str | None, *, message_id: Any) -> list[Any]:

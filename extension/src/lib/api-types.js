@@ -176,6 +176,52 @@
  */
 
 /**
+ * Layout-independent scroll position of one side-panel tab (lib/view-state.js).
+ * ``key``: transcript segment start second / summary block index the
+ * viewport top sits in; ``offset``: 0..1 of that element's height (px for key ""); ``ratio``:
+ * scrollTop / scrollable height, the fallback.
+ *
+ * @typedef {object} ScrollAnchor
+ * @property {string} key       - max 64 chars
+ * @property {number} offset
+ * @property {number} ratio     - 0..1
+ */
+
+/**
+ * Where the side panel's reader left a job. GET /jobs/{id}/view-state, and
+ * inline as JobDetails.view_state (null = never saved).
+ *
+ * @typedef {object} JobViewState
+ * @property {"summary" | "transcript" | null} [active_tab]
+ * @property {ScrollAnchor | null} [summary_scroll]
+ * @property {ScrollAnchor | null} [transcript_scroll]
+ * @property {number | null} [playback_seconds]
+ * @property {string | null} [updated_at]
+ */
+
+/**
+ * Body of PATCH /jobs/{id}/view-state. Partial: omitted fields keep their
+ * stored value, explicit null clears. Never bumps the job's updated_at and
+ * publishes no events.
+ *
+ * @typedef {object} JobViewStateUpdate
+ * @property {"summary" | "transcript" | null} [active_tab]
+ * @property {ScrollAnchor | null} [summary_scroll]
+ * @property {ScrollAnchor | null} [transcript_scroll]
+ * @property {number | null} [playback_seconds]   - 0..604800
+ */
+
+/**
+ * GET /view-state/page?url=… response and PUT /view-state/page body: the
+ * job last shown for a page (its own job or a video chip's). job_id null =
+ * nothing remembered; PUT with null forgets.
+ *
+ * @typedef {object} PageViewState
+ * @property {string} url
+ * @property {string | null} job_id
+ */
+
+/**
  * @typedef {JobSummary & {
  *   summary_md: string | null,
  *   error: string | null,
@@ -190,7 +236,8 @@
  *   media_selection?: MediaSelection | null,
  *   queued_reason?: ("transcript_unavailable"|"transcript_blocked"|"network_error") | null,
  *   whisper_queue_position?: number | null,
- *   moment_findings?: MomentFinding[]
+ *   moment_findings?: MomentFinding[],
+ *   view_state?: JobViewState | null
  * }} JobDetails
  *
  * ``low_confidence_ranges`` are contiguous spans (original audio timeline,

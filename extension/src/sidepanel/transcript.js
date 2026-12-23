@@ -152,6 +152,57 @@ let _lastCueIdx = -1;
  */
 let _scrollOnNextHighlight = false;
 
+/**
+ * While true (app.js is restoring the reader's saved scroll position, see
+ * resume.js) a render does NOT arm ``_scrollOnNextHighlight`` — a paused
+ * video must not yank the view away from the restored spot. Playing media
+ * still auto-scrolls to the current line as usual.
+ */
+let _holdForcedScroll = false;
+
+/** app.js hooks (resume.js): media samples and auto-scrolls. */
+let _onMediaSample = /** @type {((s: { jobId: string, tabId: number, info: import("../lib/media-frames.js").MediaInfo }) => void) | null} */ (null);
+let _onAutoScroll = /** @type {(() => void) | null} */ (null);
+
+/** @param {boolean} on */
+export function holdForcedScroll(on) {
+  _holdForcedScroll = on;
+  if (on) _scrollOnNextHighlight = false;
+}
+
+/** @param {typeof _onMediaSample} cb */
+export function setMediaSampleListener(cb) {
+  _onMediaSample = cb;
+}
+
+/** @param {typeof _onAutoScroll} cb */
+export function setAutoScrollListener(cb) {
+  _onAutoScroll = cb;
+}
+
+/**
+ * One probe of the shown job's source media, for callers that need the
+ * playback position while the transcript poll isn't running (Summary tab
+ * shown). Returns null while that poll runs — it reports through the
+ * media-sample listener itself — or when there's no source tab / media.
+ *
+ * @returns {Promise<{ jobId: string, tabId: number, info: import("../lib/media-frames.js").MediaInfo } | null>}
+ */
+export async function sampleSourceMedia() {
+  if (!_job || _pollId !== null || _pollStarting) return null;
+  if (_job.kind !== "youtube" && _job.kind !== "media") return null;
+  const jobId = _job.id;
+  const tabId = await _findSourceTab();
+  if (tabId == null || _job?.id !== jobId) return null;
+  try {
+    const best = await probeTab(tabId, expectedMediaRange(), mediaTargetFrames());
+    if (!best || _job?.id !== jobId) return null;
+    return { jobId, tabId, info: best.info };
+  } catch {
+    return null;
+  }
+}
+
 /** setInterval handle for the currentTime poll. */
 let _pollId = /** @type {number | null} */ (null);
 
@@ -705,7 +756,7 @@ function _renderLines(rawText) {
   _cues = [];
   _lastCueIdx = -1;
   // See _scrollOnNextHighlight's own doc comment.
-  _scrollOnNextHighlight = true;
+  _scrollOnNextHighlight = !_holdForcedScroll;
 
   // The transcript shape from build_marked_text is one [MM:SS] (or
   // [HH:MM:SS]) marker per line, followed by the bucket's text. Split
@@ -1335,8 +1386,11 @@ function _stopPoll() {
 
 async function _pollOnce() {
   if (_pollTabId == null) return;
-  const result = await _readMediaState(_pollTabId);
+  const tabId = _pollTabId;
+  const jobId = _job?.id;
+  const result = await _readMediaState(tabId);
   if (!result) return;
+  if (jobId && _onMediaSample) _onMediaSample({ jobId, tabId, info: result });
   // One-shot override: a rebuild (language switch, translation landing,
   // pending transcript resolving) just collapsed the scroll position —
   // see _scrollOnNextHighlight's doc comment. Consume it immediately so
@@ -1609,6 +1663,7 @@ function _highlight(currentSec, scroll) {
   _cues[lo].el.classList.add("tx-line--current");
   _lastCueIdx = lo;
   if (scroll) {
+    _onAutoScroll?.();
     _cues[lo].el.scrollIntoView({ block: "center", behavior: "smooth" });
   }
 }

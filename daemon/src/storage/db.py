@@ -260,6 +260,34 @@ class TranscriptTranslation(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=utcnow)
 
 
+class JobViewState(SQLModel, table=True):
+    """Where the side panel's reader left a job (migration v14).
+
+    Scroll anchors are opaque JSON produced by the extension
+    (``api.schemas.ScrollAnchor``). ``updated_at`` is this row's own
+    timestamp — writing view state never touches ``Job.updated_at``.
+    """
+
+    __tablename__ = "job_view_state"
+
+    job_id: str = Field(foreign_key="job.id", primary_key=True)
+    active_tab: str | None = None
+    summary_scroll_json: str | None = None
+    transcript_scroll_json: str | None = None
+    playback_seconds: float | None = None
+    updated_at: datetime = Field(default_factory=utcnow)
+
+
+class PageViewState(SQLModel, table=True):
+    """Job last shown in the side panel for a page URL (migration v14)."""
+
+    __tablename__ = "page_view_state"
+
+    page_url: str = Field(primary_key=True)
+    job_id: str = Field(foreign_key="job.id", index=True)
+    updated_at: datetime = Field(default_factory=utcnow)
+
+
 # ---------------------------------------------------------------------------
 # Engine + connection lifecycle
 # ---------------------------------------------------------------------------

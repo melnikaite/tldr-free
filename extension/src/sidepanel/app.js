@@ -61,6 +61,7 @@ import {
   noteJobStatus,
 } from "./chat.js";
 import * as transcript from "./transcript.js";
+import * as resume from "./resume.js";
 import { buildWelcomeView } from "./welcome.js";
 
 /**
@@ -76,6 +77,9 @@ async function _isMyWindow(windowId) {
 
 /** Scroll to the top on a genuine view switch; stop following the end. */
 function _scrollTopForSwitch() {
+  // Save + stop recording the job we leave BEFORE scrolling, so the jump to
+  // the top is never recorded as the reader's position (resume.js).
+  resume.detach();
   setFollowing(false);
   programmaticScrollTo(0);
 }
@@ -103,6 +107,8 @@ function setActiveJob(job) {
   _chatSetActiveJob(job);
   _syncChipsToJob(job);
   transcript.setJob(job);
+  // The tab the reader left this job on (null = never saved / same job).
+  const savedTab = resume.attach(job);
   const newId = job?.id ?? null;
   const wasNoJob = _lastBroadcastJobId == null;
   if (newId !== _lastBroadcastJobId) {
@@ -114,7 +120,11 @@ function setActiveJob(job) {
     // Only force a summary-tab view when the user actually switched
     // between two existing jobs. Going from no-job → job is the
     // "just kicked off processing" path — leave the tab choice alone.
-    if (!wasNoJob && typeof switchTab === "function") switchTab("summary");
+    // A saved tab (resume.js) wins: the reader lands where they left off.
+    if (typeof switchTab === "function") {
+      if (savedTab) switchTab(savedTab);
+      else if (!wasNoJob) switchTab("summary");
+    }
   }
   // Library hand-over waiting for exactly this job — apply it now, AFTER
   // the summary-tab reset above (and after transcript.setJob cleared any
@@ -196,6 +206,45 @@ let _chipPollId = /** @type {number | null} */ (null);
 let _chipRefreshSeq = 0;
 let _chipRefreshTimer = /** @type {number | null} */ (null);
 let _chipBarSig = "";
+/**
+ * Page URL → job last shown for it (a video chip's job; null = the page
+ * itself), mirrored from the daemon (GET/PUT /view-state/page) so reopening
+ * the page — even after a browser restart — lands on that video.
+ * @type {Map<string, string | null>}
+ */
+const _pageChoice = new Map();
+/** Chip the reader clicked whose job doesn't exist yet (CTA) — remembered once it does. */
+let _pendingChoiceKey = /** @type {string | null} */ (null);
+
+/**
+ * Persist the reader's chip choice for a page (explicit clicks only —
+ * automatic view changes never overwrite it).
+ * @param {string} pageUrl
+ * @param {string | null} jobId
+ */
+function _rememberPageChoice(pageUrl, jobId) {
+  if (!pageUrl || _pageChoice.get(pageUrl) === jobId) return;
+  _pageChoice.set(pageUrl, jobId);
+  daemon.putPageViewState(pageUrl, jobId).catch(() => {});
+}
+
+/**
+ * The job remembered for ``pageUrl`` (null = none / daemon unreachable).
+ * @param {string | null | undefined} pageUrl
+ * @returns {Promise<string | null>}
+ */
+async function _rememberedPageJob(pageUrl) {
+  if (!pageUrl) return null;
+  if (_pageChoice.has(pageUrl)) return _pageChoice.get(pageUrl) ?? null;
+  try {
+    const r = await daemon.getPageViewState(pageUrl, { signal: AbortSignal.timeout(1500) });
+    const id = r?.job_id ?? null;
+    if (!_pageChoice.has(pageUrl)) _pageChoice.set(pageUrl, id);
+    return _pageChoice.get(pageUrl) ?? null;
+  } catch {
+    return null;
+  }
+}
 
 const _YT_WATCH_RE = /^https?:\/\/(?:[^/]*\.)?(?:youtube\.com|youtu\.be)\//i;
 const _PDF_RE = /\.pdf(?:$|[?#])/i;
@@ -203,8 +252,21 @@ const _PDF_RE = /\.pdf(?:$|[?#])/i;
 function _startChipPoll() {
   if (_chipPollId !== null) return;
   _chipPollId = /** @type {number} */ (
-    setInterval(() => refreshChips().catch(() => {}), CHIP_POLL_MS)
+    setInterval(() => {
+      refreshChips().catch(() => {});
+      _samplePlayback().catch(() => {});
+    }, CHIP_POLL_MS)
   );
+}
+
+/**
+ * Playback position while the transcript's own 500 ms poll isn't running
+ * (Summary tab shown): one probe per chip-poll tick, fed to resume.js.
+ */
+async function _samplePlayback() {
+  if (document.visibilityState !== "visible") return;
+  const sample = await transcript.sampleSourceMedia();
+  if (sample) await resume.onMediaSample(sample);
 }
 
 function _stopChipPoll() {
@@ -236,6 +298,7 @@ async function _panelTab() {
  */
 function _resetChipsForTab(tabId) {
   if (tabId != null && tabId === _chipTabId) return;
+  _pendingChoiceKey = null;
   _chipTabId = tabId;
   _chipPageUrl = "";
   _chips = [];
@@ -321,6 +384,11 @@ function _syncChipsToJob(job) {
     if (job.url) _jobIdByKey.set(job.url, job.id);
     _selectedChip = chipKeyForJob(job.url, _chipPageUrl, _chips);
     if (_selectedChip && _chipTabId != null) _selectedByTab.set(_chipTabId, _selectedChip);
+    if (_pendingChoiceKey && _selectedChip === _pendingChoiceKey) {
+      // The video the reader asked to analyze now has its job.
+      _pendingChoiceKey = null;
+      _rememberPageChoice(_chipPageUrl, job.id);
+    }
   }
   const chip = _chips.find((c) => c.key === _selectedChip);
   _mediaTargetPageUrl = _chipPageUrl;
@@ -427,6 +495,14 @@ chipBarEl?.addEventListener("click", (ev) => {
   const btn = /** @type {HTMLElement} */ (ev.target).closest("[data-chip-key]");
   if (!btn) return;
   const key = /** @type {HTMLElement} */ (btn).dataset.chipKey || "page";
+  _pendingChoiceKey = null;
+  if (key === "page") {
+    _rememberPageChoice(_chipPageUrl, null);
+  } else {
+    const jobId = _jobIdByKey.get(key);
+    if (jobId) _rememberPageChoice(_chipPageUrl, jobId);
+    else _pendingChoiceKey = key;
+  }
   _selectChip(key).catch((e) => console.warn("[TLDR] chip select", e));
 });
 
@@ -445,10 +521,18 @@ const transcriptTabBtn = /** @type {HTMLButtonElement | null} */ (document.getEl
 const summaryPaneEl = /** @type {HTMLElement | null} */ (document.getElementById("pane-summary"));
 const transcriptPaneEl = /** @type {HTMLElement | null} */ (document.getElementById("pane-transcript"));
 
-/** @param {"summary" | "transcript"} which */
-function switchTab(which) {
+/**
+ * @param {"summary" | "transcript"} which
+ * @param {{ byUser?: boolean }} [opts] the reader's own click / shortcut —
+ *   remembered for this job and brings back that tab's last scroll position
+ */
+function switchTab(which, opts = {}) {
   if (!summaryTabBtn || !transcriptTabBtn || !summaryPaneEl || !transcriptPaneEl) return;
   const wantSummary = which === "summary";
+  const already = summaryPaneEl.classList.contains("tab-pane--active") === wantSummary;
+  // Before the panes flip: a transcript restore must hold the transcript's
+  // forced scroll before onTabShow can render.
+  if (opts.byUser && !already) resume.noteTab(which, true);
   summaryTabBtn.classList.toggle("tab--active", wantSummary);
   transcriptTabBtn.classList.toggle("tab--active", !wantSummary);
   summaryTabBtn.setAttribute("aria-selected", String(wantSummary));
@@ -463,8 +547,8 @@ function switchTab(which) {
   }
 }
 
-summaryTabBtn?.addEventListener("click", () => switchTab("summary"));
-transcriptTabBtn?.addEventListener("click", () => switchTab("transcript"));
+summaryTabBtn?.addEventListener("click", () => switchTab("summary", { byUser: true }));
+transcriptTabBtn?.addEventListener("click", () => switchTab("transcript", { byUser: true }));
 
 // Cmd+F (Ctrl+F off-mac) while the panel has focus → find in transcript.
 // Only claimed when the shown job has a transcript; otherwise the browser
@@ -476,7 +560,7 @@ document.addEventListener("keydown", (ev) => {
   if (!mod || ev.altKey || ev.shiftKey) return;
   if (!transcript.canSearch()) return;
   ev.preventDefault();
-  if (!transcriptPaneEl?.classList.contains("tab-pane--active")) switchTab("transcript");
+  if (!transcriptPaneEl?.classList.contains("tab-pane--active")) switchTab("transcript", { byUser: true });
   transcript.focusSearch();
 });
 
@@ -518,6 +602,8 @@ async function _receiveSearchHandoff(raw) {
 /** @param {{jobId: string, query: string}} handoff */
 function _applySearchHandoff(handoff) {
   if (!transcript.canSearch()) return;  // page / pdf — silently ignored
+  // The hand-over owns the scroll position, not a saved one (resume.js).
+  resume.noteSearchHandoff(handoff.jobId);
   switchTab("transcript");
   transcript.setSearchQuery(handoff.query);
 }
@@ -833,6 +919,8 @@ function handleJobEvent(event) {
     activeJobIds.delete(j.id);
     streamAccCache.delete(j.id);
     for (const [k, id] of _jobIdByKey) if (id === j.id) _jobIdByKey.delete(k);
+    // The daemon dropped page memories pointing at it; mirror that.
+    for (const [u, id] of _pageChoice) if (id === j.id) _pageChoice.set(u, null);
   } else if (j.status === "queued" || j.status === "running") {
     activeJobIds.add(j.id);
   } else {
@@ -911,12 +999,13 @@ async function bootstrap() {
   refreshChips().catch((e) => console.warn("[TLDR] chips", e));
   let activeJobId = state?.jobId || null;
   let activeUrl = state?.url || null;
+  const panelTab = await _panelTab().catch(() => undefined);
+  const tabPageUrl = panelTab?.url && /^https?:/i.test(panelTab.url) ? normalizeUrl(panelTab.url) : null;
   if (!state) {
     // No tab sync has happened for this window yet (fresh window, or state
     // cleaned up) — resolve this window's active tab directly.
-    const tab = await _panelTab().catch(() => undefined);
-    if (tab?.url && /^https?:/i.test(tab.url)) {
-      activeUrl = normalizeUrl(tab.url);
+    if (tabPageUrl) {
+      activeUrl = tabPageUrl;
       try {
         const resp = await daemon.listJobs({ url: activeUrl, kind: PAGE_JOB_KINDS, limit: 1 });
         activeJobId = resp.items?.[0]?.id ?? null;
@@ -924,6 +1013,13 @@ async function bootstrap() {
         // daemon down — fall through to the health gate
       }
     }
+  }
+  // The tab-sync record for this very page (not a job the reader just
+  // created / opened from the Library): the video chip's job last chosen
+  // on this page (persisted, survives a browser restart) wins.
+  if (!handoff && tabPageUrl && (!state || state.url === tabPageUrl)) {
+    const remembered = await _rememberedPageJob(tabPageUrl);
+    if (remembered) activeJobId = remembered;
   }
   // A tab switch / job load raced bootstrap — it already decided the view.
   if (_loadSeq !== 0 || peekActiveJob()) return;
@@ -1046,7 +1142,17 @@ async function handleSetActiveTab(msg) {
     return;
   }
 
-  // Phase 2: definitive answer.
+  // Phase 2: definitive answer. A video chip's job the reader last chose
+  // on this page (persisted) wins over the page job.
+  {
+    const seq0 = _loadSeq;
+    const remembered = await _rememberedPageJob(url);
+    if (seq0 !== _loadSeq || (typeof msg.version === "number" && msg.version !== lastTabVersion)) return;
+    if (remembered && remembered !== jobId) {
+      await _showTabJob(remembered, peekActiveJob());
+      return;
+    }
+  }
   if (jobId === null) {
     const seq = ++_loadSeq;
     const version = msg.version;
@@ -1249,6 +1355,8 @@ async function loadAndRender(jobId) {
   loadHistory(jobId).catch((e) => console.warn("[TLDR] message history failed", e));
 
   renderFromJob(job);
+  // Back to where the reader left it (waits for late content itself).
+  resume.restoreActiveTab(job);
 }
 
 // ---------------------------------------------------------------------------

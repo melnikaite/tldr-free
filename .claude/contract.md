@@ -82,6 +82,17 @@ own frame directory. Widen them only with the containment check in
 Migration v13's columns (`media_headers_json`, `media_frame_url`,
 `media_selection_json`) are kept out of the bundle, like `media_url`.
 
+## View state is UI-only and quiet
+
+`job_view_state` / `page_view_state` (migration v14, `api/view_state.py`)
+hold the side panel's "where the reader left off". Writes never bump
+`job.updated_at` (the Library sorts by it), never publish a broker/SSE event
+(another window's panel must not react), and `PATCH` merges only the fields
+present in the body (`model_fields_set`; explicit null clears). Rows are
+deleted with their job (FK cascade plus explicit delete in `repo.delete_job`
+/ `delete_jobs_older_than`). Not exported in bundles. `ScrollAnchor` is
+opaque to the daemon — its meaning is defined in `extension/src/lib/view-state.js`.
+
 ## URL normalization
 
 The extension normalizes every URL through `lib/url.js#normalizeUrl` before
