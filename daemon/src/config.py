@@ -293,6 +293,15 @@ class WhisperConfig(_ApiKeyConfigMixin):
     # Ceiling on total seconds of audio sent to repair_model per
     # transcription (windows are processed in chronological order).
     repair_max_seconds: float = 900.0
+    # Opt-in second opinion: this ASR model re-hears the whole recording;
+    # where its words differ from the transcript the LLM is asked twice
+    # (options swapped) and the new words are used only if picked both
+    # times. Substitutions only; gaps are never filled. Adds 0.15-0.4x
+    # of the recording length. Empty = off. See workers/asr_compare.py.
+    compare_model: str = ""
+    # Ceiling on total seconds of audio sent to compare_model per
+    # transcription (chronological; beyond it the original stays).
+    compare_max_seconds: float = 7200.0
 
 
 # ISO 639-1 → English language name. Small enough to inline; covers the

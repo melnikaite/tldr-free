@@ -68,6 +68,21 @@ Both off by default (any OpenAI-compatible backend must behave as before).
   failures stop repair; requests have a 120 s timeout. Text-only replies are
   spread over the window (`asr_text.spread_text`). Diagnostics: counts and
   seconds only (`repair_*`, `request_seconds`, `first_pass_requests`).
+- `whisper.compare_model` (empty = off), `compare_max_seconds`:
+  `_compare_transcript` runs after repair, before the final collapse (pure
+  helpers in `workers/asr_compare.py`). Windows of consecutive segments
+  (<= `request_seconds` or 15 s, broken at gaps >= 3 s and at segments the
+  repair step replaced; a lone segment up to 30 s); same cut/pad/timeout/
+  no-`language` rules as repair. All ASR requests first, then all LLM calls
+  (no model swapping on the backend). A whole reply is dropped if empty, a
+  loop, newly drifted, 0.4-2.5x off in word count or < 0.3 similar. Only
+  difflib `replace` hunks are judged (no inserts/deletes, no gap filling);
+  the LLM (`complete`, temperature 0, 8 tokens, `respect_pause=False`) is
+  asked with A=original, and only if it says B again with the options
+  swapped; the second model wins only on B-then-A. Only `text` changes;
+  times, segment count and other keys stay. Skipped for zh/ja/th.
+  Diagnostics: `compare_*` counts only (not mirrored in the API schema,
+  same as `repair_*`).
 
 ## POST /jobs is async, always
 

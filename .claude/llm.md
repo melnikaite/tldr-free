@@ -39,7 +39,9 @@ LOOK step (below) is the other multimodal caller.
 The lock is **pause-aware**: acquire waits for both the semaphore AND
 the global pause flag, and re-checks pause AFTER acquire so a flip that
 landed while the caller was queued still holds them off. Q&A passes
-`respect_pause=False` to bypass the gate (the user is actively waiting).
+`respect_pause=False` to bypass the gate (the user is actively waiting). The
+opt-in ASR comparison judge (`transcribe._compare_transcript`) also
+passes `False`: an in-flight transcription step finishes under soft pause.
 
 `stream_complete` enforces a per-chunk timeout
 (`config.llm.stream_chunk_timeout_seconds`, default 60s). Without it a

@@ -570,6 +570,8 @@ whisper:
   request_seconds: 15                 # 0 (default) = off; first pass as short requests cut at pauses
   repair_model: qwen3-1.7b-crispasr   # empty (default) = off; re-asks drifted segments + VAD-confirmed gaps
   repair_max_seconds: 900             # ceiling on audio sent to repair_model per transcription
+  compare_model: qwen3-1.7b-crispasr  # empty (default) = off; second model re-hears everything, LLM judges differences
+  compare_max_seconds: 7200           # ceiling on audio sent to compare_model per transcription
 ```
 
 English function-word share by first-pass request length: whole file 8.3%,
@@ -578,6 +580,13 @@ repair model is never the primary (it invents dialogue on silence); its
 output replaces the original only when it is non-empty, not itself
 drifted, not a repetition loop and not implausibly short, and gaps are
 filled only where VAD confirms speech.
+
+With `compare_model` set, a second model re-hears the whole recording
+(0.15-0.4x of its length extra) and each word it hears differently is put to
+the LLM twice, with the two options swapped. Its words are used only if the
+LLM picks them both times. On a 30 min German recording this fixed 24 of 30
+hand-checked wrong words and broke none of 27 right ones. Only
+substitutions are applied; gaps are never filled.
 
 `silero-vad-ggml` is a ~2 MB model that runs on LocalAI's existing
 `whisper` backend — install it from the model gallery; no extra backend or

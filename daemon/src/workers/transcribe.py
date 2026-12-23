@@ -266,7 +266,7 @@ import httpx
 
 from src.config import get_config
 from src.llm import languages
-from src.workers import asr_text, vad
+from src.workers import asr_compare, asr_text, vad
 from src.workers.timecodes import collapse_repeated_segments
 
 log = logging.getLogger(__name__)
@@ -574,6 +574,20 @@ class TranscribeDiagnostics:
     repair_windows_accepted: int = 0
     repair_seconds_asked: float = 0.0
     repair_stop_reason: str = ""
+    # whisper.compare_model second-model comparison (see
+    # _compare_transcript). Counts and seconds only, never text.
+    # compare_stop_reason is a closed set: "" (off), "completed", "budget",
+    # "http_failures", "llm_failures", "unparsable_answers",
+    # "unsupported_language" (zh/ja/th), "nothing_to_compare". It names the
+    # first thing that stopped the step early; decisions made before it apply.
+    compare_model: str | None = None
+    compare_windows_asked: int = 0
+    compare_windows_used: int = 0
+    compare_seconds_asked: float = 0.0
+    compare_spots_found: int = 0
+    compare_spots_judged: int = 0
+    compare_spots_replaced: int = 0
+    compare_stop_reason: str = ""
 
     def record_recheck(
         self, *, unit: str, index: int, of: int, start: float, end: float, verdict: str,
@@ -1030,6 +1044,20 @@ async def transcribe_audio(
             audio_path=audio_path,
             duration=result.duration_seconds or total_duration,
             missing_seconds=result.missing_seconds,
+            metadata_language=normalized_metadata_language,
+            per_job_lock=per_job_lock,
+            diagnostics=diagnostics,
+        )
+    if cfg.compare_model:
+        # Segments the repair step replaced are new dict objects (the repair
+        # model's own text); pass them by position so no marker is stored.
+        original_ids = {id(s) for s in result.segments}
+        repaired = {i for i, s in enumerate(segments_out) if id(s) not in original_ids}
+        segments_out = await _compare_transcript(
+            segments_out,
+            repaired=repaired,
+            audio_path=audio_path,
+            duration=result.duration_seconds or total_duration,
             metadata_language=normalized_metadata_language,
             per_job_lock=per_job_lock,
             diagnostics=diagnostics,
@@ -3421,6 +3449,165 @@ async def _repair_transcript(
         diagnostics.repair_seconds_asked, stop_reason,
     )
     return out, missing
+
+
+# ---------------------------------------------------------------------------
+# Opt-in: second-model comparison judged by the LLM (whisper.compare_model)
+# ---------------------------------------------------------------------------
+# Pure parts and the measurement behind them: workers/asr_compare.py.
+
+_COMPARE_MAX_CONSECUTIVE_LLM_FAILURES = 2
+_COMPARE_MAX_CONSECUTIVE_UNPARSABLE = 5
+
+
+async def _compare_transcript(
+    segments: list[dict[str, Any]],
+    *,
+    repaired: set[int],
+    audio_path: Path,
+    duration: float | None,
+    metadata_language: str | None,
+    per_job_lock: asyncio.Semaphore,
+    diagnostics: TranscribeDiagnostics,
+) -> list[dict[str, Any]]:
+    """Let ``whisper.compare_model`` re-hear the recording and replace a
+    differing spot only when the LLM picks the second model's words in BOTH
+    orders. Returns new segments (same count and times, only ``text`` may
+    differ); never raises for backend/ffmpeg/LLM trouble. All ASR requests
+    run first, then all LLM calls, so the backend does not swap models back
+    and forth. ``repaired`` are indices (into ``segments``) of segments the
+    repair step already replaced — they are skipped."""
+    from src.llm import client as llm_client
+
+    cfg = get_config().whisper
+    diagnostics.compare_model = cfg.compare_model
+    order = sorted(range(len(segments)), key=lambda i: _segment_start(segments[i]))
+    segs = [segments[i] for i in order]
+    skip = {pos for pos, i in enumerate(order) if i in repaired}
+
+    dominant = metadata_language or languages.detect_language(
+        " ".join(str(s.get("text") or "") for s in segs)
+    )
+    if dominant in asr_compare.NO_SPACE_LANGUAGES:
+        diagnostics.compare_stop_reason = "unsupported_language"
+        return segments
+
+    tokens = asr_compare.tokenize_segments(segs)
+    max_window = cfg.request_seconds if cfg.request_seconds > 0 else asr_compare.DEFAULT_WINDOW_SECONDS
+    windows = asr_compare.plan_windows(segs, tokens, skip=skip, max_window=max_window)
+    if not windows:
+        diagnostics.compare_stop_reason = "nothing_to_compare"
+        return segments
+
+    # Phase 1: ASR.
+    stop_reason = ""
+    replies: list[tuple[asr_compare.Window, str]] = []
+    consecutive_failures = 0
+    for win in windows:
+        length = win.end - win.start
+        if diagnostics.compare_seconds_asked + length > cfg.compare_max_seconds:
+            stop_reason = "budget"
+            break
+        cut_start = max(0.0, win.start - _REPAIR_PAD_SECONDS)
+        cut_end = win.end + _REPAIR_PAD_SECONDS
+        if duration is not None:
+            cut_end = min(cut_end, duration)
+        cut = await asyncio.to_thread(_cut_audio_wav, audio_path, cut_start, cut_end - cut_start)
+        if cut is None:
+            log.warning("transcribe: compare cut failed at %.1fs — keeping original", win.start)
+            continue
+        diagnostics.compare_windows_asked += 1
+        diagnostics.compare_seconds_asked += length
+        try:
+            # NO language, same reason as in _repair_transcript: a pinned
+            # language makes the second model translate genuine speech.
+            payload = await _call_whisper(
+                per_job_lock, cut, model=cfg.compare_model, timeout=_REPAIR_TIMEOUT_SECONDS
+            )
+        except (httpx.HTTPError, ValueError) as exc:
+            consecutive_failures += 1
+            log.warning(
+                "transcribe: compare request failed (%s) — keeping original",
+                type(exc).__name__,
+            )
+            if consecutive_failures >= _REPAIR_MAX_CONSECUTIVE_HTTP_FAILURES:
+                stop_reason = "http_failures"
+                break
+            continue
+        finally:
+            _discard_cut(cut)
+        consecutive_failures = 0
+        raw = _normalise_segments(payload.get("segments"))
+        reply = " ".join(s["text"] for s in raw) or str(payload.get("text") or "").strip()
+        replies.append((win, reply))
+    diagnostics.compare_seconds_asked = round(diagnostics.compare_seconds_asked, 1)
+
+    spots: list[asr_compare.Spot] = []
+    for win, reply in replies:
+        original_norms = [t.norm for t in tokens[win.tok_start:win.tok_end]]
+        reject = asr_compare.reject_reason(reply, original_norms, dominant)
+        if reject is not None:
+            log.info(
+                "transcribe: compare %.1f-%.1fs reply rejected (%s)", win.start, win.end, reject
+            )
+            continue
+        diagnostics.compare_windows_used += 1
+        spots.extend(asr_compare.find_spots(win, tokens, asr_compare.reply_tokens(reply)))
+    diagnostics.compare_spots_found = len(spots)
+
+    # Phase 2: LLM, two votes per spot.
+    async def ask(spot: asr_compare.Spot, *, second_first: bool) -> str | None:
+        answer = await llm_client.complete(
+            asr_compare.build_prompt(spot, tokens, second_first=second_first),
+            max_tokens=8,
+            temperature=0.0,
+            respect_pause=False,
+        )
+        return asr_compare.parse_answer(answer)
+
+    accepted: list[asr_compare.Spot] = []
+    llm_failures = 0
+    unparsable = 0
+    for spot in spots:
+        diagnostics.compare_spots_judged += 1
+        try:
+            first = await ask(spot, second_first=False)
+            second = None
+            if first == "B":
+                second = await ask(spot, second_first=True)
+        except Exception as exc:  # backend trouble of any kind: keep original
+            llm_failures += 1
+            log.warning("transcribe: compare judge failed (%s)", type(exc).__name__)
+            if llm_failures >= _COMPARE_MAX_CONSECUTIVE_LLM_FAILURES:
+                stop_reason = stop_reason or "llm_failures"
+                break
+            continue
+        llm_failures = 0
+        if first is None or (first == "B" and second is None):
+            unparsable += 1
+            if unparsable >= _COMPARE_MAX_CONSECUTIVE_UNPARSABLE:
+                stop_reason = stop_reason or "unparsable_answers"
+                break
+            continue
+        unparsable = 0
+        if first == "B" and second == "A":
+            accepted.append(spot)
+
+    out_sorted, applied = asr_compare.apply_spots(segs, tokens, accepted)
+    diagnostics.compare_spots_replaced = applied
+    diagnostics.compare_stop_reason = stop_reason or "completed"
+    log.info(
+        "transcribe: compare used %d/%d window(s), %.0fs asked, %d spot(s), "
+        "%d judged, %d replaced (%s)",
+        diagnostics.compare_windows_used, diagnostics.compare_windows_asked,
+        diagnostics.compare_seconds_asked, diagnostics.compare_spots_found,
+        diagnostics.compare_spots_judged, applied, diagnostics.compare_stop_reason,
+    )
+    # Back to the caller's order.
+    out: list[dict[str, Any]] = list(segments)
+    for pos, i in enumerate(order):
+        out[i] = out_sorted[pos]
+    return out
 
 
 def _cut_audio_segment(src_path: Path, start: float, duration: float) -> Path | None:

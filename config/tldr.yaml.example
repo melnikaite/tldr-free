@@ -134,6 +134,12 @@ whisper:
   # strict checks; otherwise the original stays.
   # repair_model: qwen3-1.7b-crispasr
   # repair_max_seconds: 900   # ceiling on audio re-asked per transcription
+  # OPTIONAL (default off). Second ASR model that re-hears the whole
+  # recording; where it hears a word differently the LLM is asked twice
+  # (options swapped) and the new word is used only if picked both times.
+  # Adds 0.15-0.4x of the recording length. Substitutions only, gaps never filled.
+  # compare_model: qwen3-1.7b-crispasr
+  # compare_max_seconds: 7200   # ceiling on audio compared per transcription
 
 # ---------------------------------------------------------------------------
 # Backend: Gemma 4 E4B (Ollama) — uncomment to switch back from the Qwen3-VL
