@@ -3433,3 +3433,18 @@ async def test_vad_malformed_or_partial_response_does_not_crash_ensure_coverage(
     # the first window with old-style accounting for the unreached one.
     assert result_segments == segments
     assert missing == pytest.approx(2.0 + 25.0)
+
+
+def test_normalise_segments_strips_non_speech_labels_inside_speech():
+    out = transcribe._normalise_segments(
+        [
+            {"start": 0, "end": 5, "text": "Boot wird. [Music] Ja, absolut."},
+            {"start": 5, "end": 9, "text": "[Environmental Sounds]"},
+            {"start": 9, "end": 12, "text": "Siehe [Kapitel] und [1]."},
+        ]
+    )
+    assert [s["text"] for s in out] == [
+        "Boot wird. Ja, absolut.",
+        "[Environmental Sounds]",
+        "Siehe [Kapitel] und [1].",
+    ]

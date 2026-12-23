@@ -266,7 +266,7 @@ import httpx
 
 from src.config import get_config
 from src.llm import languages
-from src.workers import asr_compare, asr_text, vad
+from src.workers import vad
 from src.workers.timecodes import collapse_repeated_segments
 
 log = logging.getLogger(__name__)
@@ -299,8 +299,6 @@ async def _call_whisper(
     audio_path: Path,
     *,
     language: str | None = None,
-    model: str | None = None,
-    timeout: float | None = None,
 ) -> dict[str, Any]:
     """Gate one ``_post_audio`` call through both semaphores: the per-job
     lock first (never contended in practice — see below), then the global
@@ -321,15 +319,8 @@ async def _call_whisper(
     after that pins whatever language got detected — see the module
     docstring's "Language is detected once per call, then pinned" section.
     """
-    # model/timeout are only passed when set (repair requests), so callers
-    # and fakes of _post_audio see exactly the old call shape otherwise.
-    extra: dict[str, Any] = {}
-    if model is not None:
-        extra["model"] = model
-    if timeout is not None:
-        extra["timeout"] = timeout
     async with per_job_lock, _global_whisper_lock():
-        return await _post_audio(audio_path, language=language, **extra)
+        return await _post_audio(audio_path, language=language)
 
 
 @dataclass
@@ -559,35 +550,6 @@ class TranscribeDiagnostics:
     # entry and fall back to the pre-VAD raw-length/uncovered-length
     # treatment for the parts of this call that VAD didn't reach.
     vad_budget_exceeded: bool = False
-    # whisper.request_seconds in effect (0.0 = off) and how many first-pass
-    # requests were actually sent across all units (only counted when the
-    # feature is on) — see _first_pass_payload.
-    request_seconds: float = 0.0
-    first_pass_requests: int = 0
-    # whisper.repair_model drift/gap repair (see _repair_transcript). Counts
-    # and seconds only, never text. repair_stop_reason is a closed set:
-    # "" (off), "completed", "budget", "http_failures",
-    # "no_dominant_language", "nothing_to_repair".
-    repair_model: str | None = None
-    repair_dominant_language: str | None = None
-    repair_windows_asked: int = 0
-    repair_windows_accepted: int = 0
-    repair_seconds_asked: float = 0.0
-    repair_stop_reason: str = ""
-    # whisper.compare_model second-model comparison (see
-    # _compare_transcript). Counts and seconds only, never text.
-    # compare_stop_reason is a closed set: "" (off), "completed", "budget",
-    # "http_failures", "llm_failures", "unparsable_answers",
-    # "unsupported_language" (zh/ja/th), "nothing_to_compare". It names the
-    # first thing that stopped the step early; decisions made before it apply.
-    compare_model: str | None = None
-    compare_windows_asked: int = 0
-    compare_windows_used: int = 0
-    compare_seconds_asked: float = 0.0
-    compare_spots_found: int = 0
-    compare_spots_judged: int = 0
-    compare_spots_replaced: int = 0
-    compare_stop_reason: str = ""
 
     def record_recheck(
         self, *, unit: str, index: int, of: int, start: float, end: float, verdict: str,
@@ -1036,39 +998,13 @@ async def transcribe_audio(
             diagnostics=diagnostics,
         )
 
-    segments_out = result.segments
-    missing_out = result.missing_seconds
-    if cfg.repair_model:
-        segments_out, missing_out = await _repair_transcript(
-            result.segments,
-            audio_path=audio_path,
-            duration=result.duration_seconds or total_duration,
-            missing_seconds=result.missing_seconds,
-            metadata_language=normalized_metadata_language,
-            per_job_lock=per_job_lock,
-            diagnostics=diagnostics,
-        )
-    if cfg.compare_model:
-        # Segments the repair step replaced are new dict objects (the repair
-        # model's own text); pass them by position so no marker is stored.
-        original_ids = {id(s) for s in result.segments}
-        repaired = {i for i, s in enumerate(segments_out) if id(s) not in original_ids}
-        segments_out = await _compare_transcript(
-            segments_out,
-            repaired=repaired,
-            audio_path=audio_path,
-            duration=result.duration_seconds or total_duration,
-            metadata_language=normalized_metadata_language,
-            per_job_lock=per_job_lock,
-            diagnostics=diagnostics,
-        )
-    diagnostics.final_missing_seconds = missing_out
-    final_segments, _discarded = collapse_repeated_segments(segments_out)
+    diagnostics.final_missing_seconds = result.missing_seconds
+    final_segments, _discarded = collapse_repeated_segments(result.segments)
     return TranscribeResult(
         segments=final_segments,
         language=result.language,
         duration_seconds=result.duration_seconds,
-        missing_seconds=missing_out,
+        missing_seconds=result.missing_seconds,
         diagnostics=diagnostics,
     )
 
@@ -1178,13 +1114,7 @@ async def _transcribe_whole(
     metadata is absent and the backend doesn't self-report, this stays
     unpinned and every recheck auto-detects independently, exactly as
     before language pinning existed at all."""
-    payload = await _first_pass_payload(
-        per_job_lock,
-        audio_path,
-        language=metadata_language,
-        unit_duration=total_duration,
-        diagnostics=diagnostics,
-    )
+    payload = await _call_whisper(per_job_lock, audio_path, language=metadata_language)
     result = _parse_payload(payload, total_duration=total_duration)
     pinned_language, provenance = _bootstrap_language(
         payload, result, metadata_language=metadata_language
@@ -1365,18 +1295,7 @@ async def _transcribe_chunked(
             # here — is what makes the per-job semaphore never contended in
             # practice (see _call_whisper's docstring); it's still acquired
             # explicitly on every call rather than relied on implicitly.
-            # The last chunk may be shorter than chunk_seconds if the file
-            # doesn't divide evenly (ffmpeg's -t just stops at EOF) — use
-            # whatever's actually left of the known total as this chunk's
-            # expected coverage, not the nominal per-chunk length.
-            expected_local_duration = min(chunk_seconds, duration - offset)
-            payload = await _first_pass_payload(
-                per_job_lock,
-                chunk_path,
-                language=pinned_language,
-                unit_duration=expected_local_duration,
-                diagnostics=diagnostics,
-            )
+            payload = await _call_whisper(per_job_lock, chunk_path, language=pinned_language)
             part = _parse_payload(payload, total_duration=chunk_seconds)
             if idx == 0:
                 pinned_language, language_provenance = _bootstrap_language(
@@ -1404,6 +1323,11 @@ async def _transcribe_chunked(
             if diagnostics is not None:
                 diagnostics.pinned_language = pinned_language
                 diagnostics.language_pin_source = language_provenance
+            # The last chunk may be shorter than chunk_seconds if the file
+            # doesn't divide evenly (ffmpeg's -t just stops at EOF) — use
+            # whatever's actually left of the known total as this chunk's
+            # expected coverage, not the nominal per-chunk length.
+            expected_local_duration = min(chunk_seconds, duration - offset)
             segments, missing = await _ensure_coverage(
                 part.segments,
                 source_path=chunk_path,
@@ -2916,700 +2840,6 @@ async def _ensure_coverage(
     return working, missing
 
 
-# ---------------------------------------------------------------------------
-# Opt-in: short first-pass requests (whisper.request_seconds)
-# ---------------------------------------------------------------------------
-#
-# MEASURED (30:28 German webinar, parakeet-cpp-tdt-0.6b-v3 on LocalAI):
-# Parakeet v3 can't be pinned to a language and drifts into English, more
-# the longer the request — English function-word share: whole file 8.3%,
-# 300 s 33.9% (and ~half the words lost), 60 s 16.9%, 30 s 12.4%, 20 s
-# 5.1%, 15 s 2.7%, 10 s 3.0%. Hence: send each unit's first pass as ~15 s
-# requests cut at pauses. Off by default (other backends don't need it).
-
-# ffmpeg silencedetect parameters that found usable pauses in speech.
-_SILENCE_NOISE = "-35dB"
-_SILENCE_MIN_SECONDS = 0.25
-# 16 kHz mono s16le WAV bytes per second — the short-request cut format.
-_WAV_BYTES_PER_SECOND = 32_000
-
-
-def _detect_silences(audio_path: Path, duration: float | None) -> list[tuple[float, float]] | None:
-    """One ffmpeg ``silencedetect`` pass over ``audio_path``. ``None`` when
-    ffmpeg is unavailable or the pass fails (caller falls back to a fixed
-    grid)."""
-    ffmpeg = _ffmpeg_bin("ffmpeg")
-    if not ffmpeg:
-        return None
-    try:
-        proc = subprocess.run(
-            [
-                ffmpeg, "-hide_banner", "-nostats", "-i", str(audio_path),
-                "-af", f"silencedetect=noise={_SILENCE_NOISE}:d={_SILENCE_MIN_SECONDS}",
-                "-f", "null", "-",
-            ],
-            check=True, capture_output=True, text=True, errors="replace",
-        )
-    except (subprocess.CalledProcessError, OSError) as exc:
-        log.warning("transcribe: silencedetect failed (%s) — fixed-grid cuts", exc)
-        return None
-    return asr_text.parse_silencedetect(proc.stderr, duration)
-
-
-def _cut_audio_wav(src_path: Path, start: float, duration: float) -> Path | None:
-    """Cut ``[start, start+duration)`` out of ``src_path`` re-encoded to
-    16 kHz mono PCM WAV. Unlike ``_cut_audio_segment`` (codec copy, which
-    can only cut at packet/frame boundaries) this is sample-accurate, which
-    matters when ~120 short windows get merged back onto one timeline. Own
-    temp dir; release with ``_discard_cut``. ``None`` on any failure."""
-    ffmpeg = _ffmpeg_bin("ffmpeg")
-    if not ffmpeg:
-        return None
-    tmp_dir = Path(tempfile.mkdtemp(prefix="tldr-req-", dir=src_path.parent))
-    out = tmp_dir / "req.wav"
-    try:
-        subprocess.run(
-            [
-                ffmpeg, "-y", "-loglevel", "error",
-                "-ss", f"{start:.3f}", "-t", f"{duration:.3f}",
-                "-i", str(src_path), "-vn", "-ac", "1", "-ar", "16000",
-                "-c:a", "pcm_s16le", str(out),
-            ],
-            check=True, capture_output=True,
-        )
-    except (subprocess.CalledProcessError, OSError) as exc:
-        log.warning("transcribe: short-request ffmpeg cut failed (%s)", exc)
-        _discard_cut(out)
-        return None
-    if not out.is_file() or out.stat().st_size == 0:
-        _discard_cut(out)
-        return None
-    return out
-
-
-def _discard_cut(path: Path) -> None:
-    """Remove a cut file and its private temp dir (never raises)."""
-    with contextlib.suppress(OSError):
-        path.unlink(missing_ok=True)
-    with contextlib.suppress(OSError):
-        path.parent.rmdir()
-
-
-def _cut_for_request(src_path: Path, start: float, duration: float) -> Path | None:
-    """Sample-accurate WAV cut, unless a WAV of this length wouldn't fit the
-    upload budget (a very large request_seconds) — then codec copy."""
-    max_bytes = max(1, get_config().whisper.max_upload_mb) * 1024 * 1024
-    if duration * _WAV_BYTES_PER_SECOND > _upload_budget_bytes(max_bytes):
-        return _cut_audio_segment(src_path, start, duration)
-    return _cut_audio_wav(src_path, start, duration)
-
-
-def _place_segments(
-    payload: dict[str, Any],
-    *,
-    cut_start: float,
-    window_start: float,
-    window_end: float,
-) -> list[dict[str, Any]]:
-    """Map one window request's response onto the caller's timeline.
-
-    Backend segments are relative to the cut (which began at ``cut_start``);
-    they are shifted, starts kept monotonic, and clamped into
-    ``[window_start, window_end]``. A response without usable per-segment
-    timing (text only, or one segment spanning the whole request — e.g.
-    Qwen-ASR) gets its text spread over the window instead
-    (``asr_text.spread_text``). Only used for windows of the two opt-in
-    features, never for the legacy single-request path."""
-    raw = _normalise_segments(payload.get("segments"))
-    text = " ".join(s["text"] for s in raw) or str(payload.get("text") or "").strip()
-    if not text:
-        return []
-    cut_len = max(0.0, window_end - cut_start)
-    if asr_text.lacks_timings(raw, cut_len):
-        return asr_text.spread_text(text, window_start, window_end)
-    out: list[dict[str, Any]] = []
-    prev_start = window_start
-    for seg in raw:
-        start = min(max(seg["start"] + cut_start, prev_start), window_end)
-        end = min(max(seg["end"] + cut_start, start), window_end)
-        out.append({"start": start, "end": end, "text": seg["text"]})
-        prev_start = start
-    return out
-
-
-def _majority_language(seconds_by_language: dict[str, float]) -> str | None:
-    """Language reported for the most seconds of audio, or None. Majority
-    by seconds (not "first request wins") so one 15 s intro in the wrong
-    language can't pin the whole unit — see _bootstrap_language's
-    docstring for the incident that pinning a single bad sample caused."""
-    if not seconds_by_language:
-        return None
-    return max(seconds_by_language.items(), key=lambda kv: kv[1])[0]
-
-
-async def _first_pass_payload(
-    per_job_lock: asyncio.Semaphore,
-    audio_path: Path,
-    *,
-    language: str | None,
-    unit_duration: float | None,
-    diagnostics: TranscribeDiagnostics | None,
-) -> dict[str, Any]:
-    """The FIRST request(s) for one unit (whole file, or one chunk).
-
-    ``whisper.request_seconds <= 0`` (default): exactly one
-    ``_call_whisper`` — the pre-existing behaviour, byte for byte.
-
-    Otherwise the unit is sent as consecutive short requests cut at pauses
-    (``asr_text.plan_request_windows``), cut lazily one at a time, and the
-    results merged into ONE payload-shaped dict with unit-relative times,
-    so ``_parse_payload``/``_bootstrap_language``/``_ensure_coverage``
-    downstream work per unit exactly as before. Degrades, never fails: an
-    unknown duration or a first cut failing -> one request for the unit;
-    silencedetect failing -> fixed grid; a later cut failing -> that window
-    is skipped and left to the coverage check. HTTP errors propagate like
-    the chunk loop's (so the 413 fallback in ``transcribe_audio`` works).
-    ``language`` goes to every short request; without one they auto-detect.
-    """
-    max_seconds = get_config().whisper.request_seconds
-    if max_seconds <= 0:
-        return await _call_whisper(per_job_lock, audio_path, language=language)
-    if diagnostics is not None:
-        diagnostics.request_seconds = max_seconds
-    # The file's own length first: unit_duration may be rounded publisher
-    # metadata or a chunk's nominal length, and cutting up to a value that is
-    # too short would silently drop the tail (a single request never did).
-    duration = await asyncio.to_thread(_probe_duration, audio_path)
-    if duration is None or duration <= 0:
-        duration = unit_duration
-    if duration is None or duration <= 0 or duration <= max_seconds:
-        if diagnostics is not None:
-            diagnostics.first_pass_requests += 1
-        return await _call_whisper(per_job_lock, audio_path, language=language)
-
-    silences = await asyncio.to_thread(_detect_silences, audio_path, duration)
-    windows = asr_text.plan_request_windows(duration, max_seconds, silences or [])
-    merged: list[dict[str, Any]] = []
-    seconds_by_language: dict[str, float] = {}
-    for idx, (w_start, w_end) in enumerate(windows):
-        cut = await asyncio.to_thread(_cut_for_request, audio_path, w_start, w_end - w_start)
-        if cut is None:
-            if idx == 0:
-                log.warning("transcribe: cannot cut short requests — single request for unit")
-                if diagnostics is not None:
-                    diagnostics.first_pass_requests += 1
-                return await _call_whisper(per_job_lock, audio_path, language=language)
-            continue
-        try:
-            payload = await _call_whisper(per_job_lock, cut, language=language)
-        finally:
-            _discard_cut(cut)
-        if diagnostics is not None:
-            diagnostics.first_pass_requests += 1
-        raw_lang = payload.get("language")
-        if isinstance(raw_lang, str) and raw_lang.strip():
-            key = raw_lang.strip().lower()
-            seconds_by_language[key] = seconds_by_language.get(key, 0.0) + (w_end - w_start)
-        for seg in _place_segments(
-            payload, cut_start=w_start, window_start=w_start, window_end=w_end
-        ):
-            if merged and seg["start"] < merged[-1]["start"]:
-                seg["start"] = merged[-1]["start"]
-                seg["end"] = max(seg["end"], seg["start"])
-            merged.append(seg)
-    log.info(
-        "transcribe: first pass as %d short request(s) of <= %.0fs (%s)",
-        len(windows), max_seconds, "pauses" if silences else "fixed grid",
-    )
-    return {
-        "segments": merged,
-        "text": " ".join(s["text"] for s in merged),
-        "language": _majority_language(seconds_by_language),
-        "duration": duration,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Opt-in: drift/gap repair with a second model (whisper.repair_model)
-# ---------------------------------------------------------------------------
-#
-# MEASURED (same webinar, 15 s first pass, then re-asking only drifted
-# segments and gaps with qwen3-1.7b-crispasr): English share
-# 2.7% -> 0.7%, no gaps left, only 168 s re-asked. But Qwen INVENTS dialogue
-# on non-speech (a real 32 s silence produced a different made-up sentence
-# every run) and has ~2x Parakeet's WER on Russian — so it is never the
-# primary, gaps are filled only where VAD confirms speech, and its output
-# is accepted only under the checks in _accept_repair; otherwise the
-# ORIGINAL text stays (owner's rule: wrong text beats a hole; genuine
-# English passages must survive).
-
-_REPAIR_MIN_GAP_SECONDS = 3.0
-_REPAIR_MERGE_SECONDS = 3.0
-_REPAIR_DEFAULT_WINDOW_SECONDS = 15.0
-_REPAIR_PAD_SECONDS = 0.2
-_REPAIR_TIMEOUT_SECONDS = 120.0
-_REPAIR_MAX_CONSECUTIVE_HTTP_FAILURES = 2
-_REPAIR_GAP_MIN_SPEECH_SECONDS = 1.0
-_REPAIR_GAP_MIN_SPEECH_FRACTION = 0.3
-_REPAIR_MIN_WORD_RATIO = 0.4
-
-
-@dataclass
-class _Element:
-    """One stretch of the timeline: a segment (``seg_index`` set) or a gap."""
-
-    start: float
-    end: float
-    seg_index: int | None
-    flagged: bool  # drifted segment / VAD-confirmed speech gap
-    neutral: bool = False  # short gap: may sit inside a window, never starts one
-
-
-@dataclass
-class _RepairWindow:
-    start: float
-    end: float
-    seg_indices: list[int]
-
-
-def _timeline_elements(
-    segments: list[dict[str, Any]],
-    duration: float | None,
-    drifted: set[int],
-) -> tuple[list[_Element], list[_Element]]:
-    """Segments and the gaps between/around them, in order. Returns
-    ``(elements, long_gaps)``; long gaps start unflagged until VAD confirms
-    speech in them."""
-    elements: list[_Element] = []
-    gaps: list[_Element] = []
-    cursor = 0.0
-
-    def add_gap(start: float, end: float) -> None:
-        if end - start >= _REPAIR_MIN_GAP_SECONDS:
-            gap = _Element(start, end, None, flagged=False)
-            gaps.append(gap)
-            elements.append(gap)
-        elif end > start:
-            elements.append(_Element(start, end, None, flagged=False, neutral=True))
-
-    for i, seg in enumerate(segments):
-        s, e = _segment_start(seg), _segment_end(seg)
-        add_gap(cursor, s)
-        elements.append(_Element(s, max(s, e), i, flagged=i in drifted))
-        cursor = max(cursor, e)
-    if duration is not None:
-        add_gap(cursor, duration)
-    return elements, gaps
-
-
-def _repair_windows(elements: list[_Element], max_window: float) -> list[_RepairWindow]:
-    """Group flagged elements into windows: runs of flagged elements joined
-    only by short (< 3 s) neutral gaps — an unflagged segment or long
-    unconfirmed gap breaks a run, so good segments are never swallowed.
-    Runs are split to <= ``max_window`` at segment starts; a long confirmed
-    gap is split on a fixed grid (no segment starts inside it)."""
-    windows: list[_RepairWindow] = []
-    piece: list[_Element] = []
-
-    def close() -> None:
-        while piece and piece[-1].neutral:
-            piece.pop()
-        while piece and piece[0].neutral:
-            piece.pop(0)
-        if piece:
-            windows.append(
-                _RepairWindow(
-                    piece[0].start,
-                    piece[-1].end,
-                    [el.seg_index for el in piece if el.seg_index is not None],
-                )
-            )
-        piece.clear()
-
-    for el in elements:
-        if not el.flagged and not el.neutral:
-            close()
-            continue
-        if el.neutral:
-            if piece:
-                piece.append(el)
-            continue
-        if el.seg_index is None and el.end - el.start > max_window:
-            close()
-            n = math.ceil((el.end - el.start) / max_window)
-            step = (el.end - el.start) / n
-            for k in range(n):
-                windows.append(_RepairWindow(el.start + k * step, el.start + (k + 1) * step, []))
-            continue
-        if piece and el.end - piece[0].start > max_window:
-            close()
-        piece.append(el)
-    close()
-    return windows
-
-
-def _accept_repair(
-    text: str, *, original_text: str, dominant: str
-) -> str | None:
-    """Why a repair is rejected (closed set) or None when accepted."""
-    from src.llm.degeneration import find_loop
-
-    new_words = asr_text.words(text)
-    if not new_words:
-        return "empty"
-    # Only when there is an original to fall back to: in a gap VAD confirmed
-    # as speech, English text beats a hole.
-    if original_text and asr_text.is_drifted(text, dominant):
-        return "still_drifted"
-    if find_loop(text) is not None:
-        return "repetition_loop"
-    if original_text:
-        orig_words = asr_text.words(original_text)
-        if len(new_words) < _REPAIR_MIN_WORD_RATIO * len(orig_words):
-            return "too_short"
-    return None
-
-
-def _subtract_spans(
-    spans: list[dict[str, Any]], filled: list[tuple[float, float]]
-) -> tuple[list[dict[str, Any]], float]:
-    """Remove ``filled`` intervals from diagnostics span entries; returns
-    the new entries and how many seconds were removed."""
-    out: list[dict[str, Any]] = []
-    removed = 0.0
-    for span in spans:
-        pieces = [(float(span["window_start"]), float(span["window_end"]))]
-        for fs, fe in filled:
-            nxt: list[tuple[float, float]] = []
-            for ps, pe in pieces:
-                ov = min(pe, fe) - max(ps, fs)
-                if ov <= 0:
-                    nxt.append((ps, pe))
-                    continue
-                removed += ov
-                if fs > ps:
-                    nxt.append((ps, fs))
-                if fe < pe:
-                    nxt.append((fe, pe))
-            pieces = nxt
-        for ps, pe in pieces:
-            if pe - ps > 0.05:
-                out.append(dict(span, window_start=round(ps, 1), window_end=round(pe, 1)))
-    return out, removed
-
-
-async def _repair_transcript(
-    segments: list[dict[str, Any]],
-    *,
-    audio_path: Path,
-    duration: float | None,
-    missing_seconds: float,
-    metadata_language: str | None,
-    per_job_lock: asyncio.Semaphore,
-    diagnostics: TranscribeDiagnostics,
-) -> tuple[list[dict[str, Any]], float]:
-    """Re-ask ``whisper.repair_model`` for drifted segments and VAD-confirmed
-    speech gaps; returns ``(segments, missing_seconds)``. Never raises for
-    backend/ffmpeg trouble — the transcript is kept as is. Windows are
-    processed in chronological order until ``repair_max_seconds`` of audio
-    has been asked (simple and predictable; drift clusters in long
-    stretches anyway). Segments here are on the ABSOLUTE timeline."""
-    cfg = get_config().whisper
-    diagnostics.repair_model = cfg.repair_model
-    segs = sorted(segments, key=_segment_start)
-
-    # 1. Dominant language: publisher metadata, else the FULL transcript
-    # text (all segments, never a single sample).
-    dominant = metadata_language or languages.detect_language(
-        " ".join(str(s.get("text") or "") for s in segs)
-    )
-    diagnostics.repair_dominant_language = dominant
-    if not dominant:
-        diagnostics.repair_stop_reason = "no_dominant_language"
-        return segments, missing_seconds
-
-    # 2. Drifted segments (English while dominant is something else).
-    drifted = {
-        i for i, s in enumerate(segs) if asr_text.is_drifted(str(s.get("text") or ""), dominant)
-    }
-
-    # 3. Gaps: only where VAD confirms real speech; no VAD -> no gap filling.
-    elements, gaps = _timeline_elements(segs, duration, drifted)
-    if gaps and cfg.vad_model:
-        vad_map = await vad.speech_seconds(audio_path, [(g.start, g.end) for g in gaps])
-        for g in gaps:
-            speech = (vad_map or {}).get((g.start, g.end))
-            if speech is not None and (
-                speech >= _REPAIR_GAP_MIN_SPEECH_SECONDS
-                and speech >= _REPAIR_GAP_MIN_SPEECH_FRACTION * (g.end - g.start)
-            ):
-                g.flagged = True
-
-    max_window = cfg.request_seconds if cfg.request_seconds > 0 else _REPAIR_DEFAULT_WINDOW_SECONDS
-    windows = _repair_windows(elements, max_window)
-    if not windows:
-        diagnostics.repair_stop_reason = "nothing_to_repair"
-        return segments, missing_seconds
-
-    accepted: list[tuple[_RepairWindow, list[dict[str, Any]]]] = []
-    consecutive_failures = 0
-    stop_reason = "completed"
-    for win in windows:
-        length = win.end - win.start
-        if diagnostics.repair_seconds_asked + length > cfg.repair_max_seconds:
-            stop_reason = "budget"
-            break
-        cut_start = max(0.0, win.start - _REPAIR_PAD_SECONDS)
-        cut_end = win.end + _REPAIR_PAD_SECONDS
-        if duration is not None:
-            cut_end = min(cut_end, duration)
-        cut = await asyncio.to_thread(_cut_audio_wav, audio_path, cut_start, cut_end - cut_start)
-        if cut is None:
-            log.warning("transcribe: repair cut failed at %.1fs — keeping original", win.start)
-            continue
-        diagnostics.repair_windows_asked += 1
-        diagnostics.repair_seconds_asked += length
-        try:
-            payload = await _call_whisper(
-                per_job_lock,
-                cut,
-                # Deliberately NO language: measured, qwen3-1.7b-crispasr
-                # told language=de TRANSLATES genuine English speech into
-                # fluent German, which no text check can catch. Left to
-                # auto-detect it writes English as English (rejected below,
-                # original kept) and still returns German for drifted spots.
-                model=cfg.repair_model,
-                timeout=_REPAIR_TIMEOUT_SECONDS,
-            )
-        except (httpx.HTTPError, ValueError) as exc:
-            consecutive_failures += 1
-            log.warning(
-                "transcribe: repair request failed (%s) — keeping original",
-                type(exc).__name__,
-            )
-            if consecutive_failures >= _REPAIR_MAX_CONSECUTIVE_HTTP_FAILURES:
-                stop_reason = "http_failures"
-                break
-            continue
-        finally:
-            _discard_cut(cut)
-        consecutive_failures = 0
-
-        original_text = " ".join(str(segs[i].get("text") or "") for i in win.seg_indices)
-        new_segments = _place_segments(
-            payload, cut_start=cut_start, window_start=win.start, window_end=win.end
-        )
-        reject = _accept_repair(
-            " ".join(s["text"] for s in new_segments),
-            original_text=original_text,
-            dominant=dominant,
-        )
-        if reject is not None:
-            log.info(
-                "transcribe: repair %.1f-%.1fs rejected (%s) — keeping original",
-                win.start, win.end, reject,
-            )
-            continue
-        accepted.append((win, new_segments))
-        diagnostics.repair_windows_accepted += 1
-    diagnostics.repair_stop_reason = stop_reason
-    diagnostics.repair_seconds_asked = round(diagnostics.repair_seconds_asked, 1)
-    if not accepted:
-        return segments, missing_seconds
-
-    # 7. Replace in-window; clamp to neighbours so nothing overlaps.
-    replaced = {i for win, _ in accepted for i in win.seg_indices}
-    kept = [s for i, s in enumerate(segs) if i not in replaced]
-    out = list(kept)
-    for win, new_segments in accepted:
-        lo = max([win.start] + [_segment_end(s) for s in kept if _segment_start(s) < win.start])
-        hi = min([win.end] + [_segment_start(s) for s in kept if _segment_start(s) >= win.end])
-        if hi <= lo:
-            # No room next to an overlapping neighbour: put the originals
-            # back rather than leave a hole.
-            out.extend(segs[i] for i in win.seg_indices)
-            continue
-        for seg in new_segments:
-            start = min(max(seg["start"], lo), hi)
-            end = min(max(seg["end"], start), hi)
-            out.append({"start": start, "end": end, "text": seg["text"]})
-    out.sort(key=_segment_start)
-
-    # Filled time that had been counted as missing speech is no longer missing.
-    filled = [(win.start, win.end) for win, _ in accepted]
-    diagnostics.missing_spans, removed = _subtract_spans(diagnostics.missing_spans, filled)
-    diagnostics.missing_span_count = len(diagnostics.missing_spans)
-    diagnostics.missing_span_total_seconds = sum(
-        float(s["window_end"]) - float(s["window_start"]) for s in diagnostics.missing_spans
-    )
-    missing = max(0.0, missing_seconds - removed)
-    log.info(
-        "transcribe: repair accepted %d/%d window(s), %.0fs asked (%s)",
-        diagnostics.repair_windows_accepted, diagnostics.repair_windows_asked,
-        diagnostics.repair_seconds_asked, stop_reason,
-    )
-    return out, missing
-
-
-# ---------------------------------------------------------------------------
-# Opt-in: second-model comparison judged by the LLM (whisper.compare_model)
-# ---------------------------------------------------------------------------
-# Pure parts and the measurement behind them: workers/asr_compare.py.
-
-_COMPARE_MAX_CONSECUTIVE_LLM_FAILURES = 2
-_COMPARE_MAX_CONSECUTIVE_UNPARSABLE = 5
-
-
-async def _compare_transcript(
-    segments: list[dict[str, Any]],
-    *,
-    repaired: set[int],
-    audio_path: Path,
-    duration: float | None,
-    metadata_language: str | None,
-    per_job_lock: asyncio.Semaphore,
-    diagnostics: TranscribeDiagnostics,
-) -> list[dict[str, Any]]:
-    """Let ``whisper.compare_model`` re-hear the recording and replace a
-    differing spot only when the LLM picks the second model's words in BOTH
-    orders. Returns new segments (same count and times, only ``text`` may
-    differ); never raises for backend/ffmpeg/LLM trouble. All ASR requests
-    run first, then all LLM calls, so the backend does not swap models back
-    and forth. ``repaired`` are indices (into ``segments``) of segments the
-    repair step already replaced — they are skipped."""
-    from src.llm import client as llm_client
-
-    cfg = get_config().whisper
-    diagnostics.compare_model = cfg.compare_model
-    order = sorted(range(len(segments)), key=lambda i: _segment_start(segments[i]))
-    segs = [segments[i] for i in order]
-    skip = {pos for pos, i in enumerate(order) if i in repaired}
-
-    dominant = metadata_language or languages.detect_language(
-        " ".join(str(s.get("text") or "") for s in segs)
-    )
-    if dominant in asr_compare.NO_SPACE_LANGUAGES:
-        diagnostics.compare_stop_reason = "unsupported_language"
-        return segments
-
-    tokens = asr_compare.tokenize_segments(segs)
-    max_window = cfg.request_seconds if cfg.request_seconds > 0 else asr_compare.DEFAULT_WINDOW_SECONDS
-    windows = asr_compare.plan_windows(segs, tokens, skip=skip, max_window=max_window)
-    if not windows:
-        diagnostics.compare_stop_reason = "nothing_to_compare"
-        return segments
-
-    # Phase 1: ASR.
-    stop_reason = ""
-    replies: list[tuple[asr_compare.Window, str]] = []
-    consecutive_failures = 0
-    for win in windows:
-        length = win.end - win.start
-        if diagnostics.compare_seconds_asked + length > cfg.compare_max_seconds:
-            stop_reason = "budget"
-            break
-        cut_start = max(0.0, win.start - _REPAIR_PAD_SECONDS)
-        cut_end = win.end + _REPAIR_PAD_SECONDS
-        if duration is not None:
-            cut_end = min(cut_end, duration)
-        cut = await asyncio.to_thread(_cut_audio_wav, audio_path, cut_start, cut_end - cut_start)
-        if cut is None:
-            log.warning("transcribe: compare cut failed at %.1fs — keeping original", win.start)
-            continue
-        diagnostics.compare_windows_asked += 1
-        diagnostics.compare_seconds_asked += length
-        try:
-            # NO language, same reason as in _repair_transcript: a pinned
-            # language makes the second model translate genuine speech.
-            payload = await _call_whisper(
-                per_job_lock, cut, model=cfg.compare_model, timeout=_REPAIR_TIMEOUT_SECONDS
-            )
-        except (httpx.HTTPError, ValueError) as exc:
-            consecutive_failures += 1
-            log.warning(
-                "transcribe: compare request failed (%s) — keeping original",
-                type(exc).__name__,
-            )
-            if consecutive_failures >= _REPAIR_MAX_CONSECUTIVE_HTTP_FAILURES:
-                stop_reason = "http_failures"
-                break
-            continue
-        finally:
-            _discard_cut(cut)
-        consecutive_failures = 0
-        raw = _normalise_segments(payload.get("segments"))
-        reply = " ".join(s["text"] for s in raw) or str(payload.get("text") or "").strip()
-        replies.append((win, reply))
-    diagnostics.compare_seconds_asked = round(diagnostics.compare_seconds_asked, 1)
-
-    spots: list[asr_compare.Spot] = []
-    for win, reply in replies:
-        original_norms = [t.norm for t in tokens[win.tok_start:win.tok_end]]
-        reject = asr_compare.reject_reason(reply, original_norms, dominant)
-        if reject is not None:
-            log.info(
-                "transcribe: compare %.1f-%.1fs reply rejected (%s)", win.start, win.end, reject
-            )
-            continue
-        diagnostics.compare_windows_used += 1
-        spots.extend(asr_compare.find_spots(win, tokens, asr_compare.reply_tokens(reply)))
-    diagnostics.compare_spots_found = len(spots)
-
-    # Phase 2: LLM, two votes per spot.
-    async def ask(spot: asr_compare.Spot, *, second_first: bool) -> str | None:
-        answer = await llm_client.complete(
-            asr_compare.build_prompt(spot, tokens, second_first=second_first),
-            max_tokens=8,
-            temperature=0.0,
-            respect_pause=False,
-        )
-        return asr_compare.parse_answer(answer)
-
-    accepted: list[asr_compare.Spot] = []
-    llm_failures = 0
-    unparsable = 0
-    for spot in spots:
-        diagnostics.compare_spots_judged += 1
-        try:
-            first = await ask(spot, second_first=False)
-            second = None
-            if first == "B":
-                second = await ask(spot, second_first=True)
-        except Exception as exc:  # backend trouble of any kind: keep original
-            llm_failures += 1
-            log.warning("transcribe: compare judge failed (%s)", type(exc).__name__)
-            if llm_failures >= _COMPARE_MAX_CONSECUTIVE_LLM_FAILURES:
-                stop_reason = stop_reason or "llm_failures"
-                break
-            continue
-        llm_failures = 0
-        if first is None or (first == "B" and second is None):
-            unparsable += 1
-            if unparsable >= _COMPARE_MAX_CONSECUTIVE_UNPARSABLE:
-                stop_reason = stop_reason or "unparsable_answers"
-                break
-            continue
-        unparsable = 0
-        if first == "B" and second == "A":
-            accepted.append(spot)
-
-    out_sorted, applied = asr_compare.apply_spots(segs, tokens, accepted)
-    diagnostics.compare_spots_replaced = applied
-    diagnostics.compare_stop_reason = stop_reason or "completed"
-    log.info(
-        "transcribe: compare used %d/%d window(s), %.0fs asked, %d spot(s), "
-        "%d judged, %d replaced (%s)",
-        diagnostics.compare_windows_used, diagnostics.compare_windows_asked,
-        diagnostics.compare_seconds_asked, diagnostics.compare_spots_found,
-        diagnostics.compare_spots_judged, applied, diagnostics.compare_stop_reason,
-    )
-    # Back to the caller's order.
-    out: list[dict[str, Any]] = list(segments)
-    for pos, i in enumerate(order):
-        out[i] = out_sorted[pos]
-    return out
-
-
 def _cut_audio_segment(src_path: Path, start: float, duration: float) -> Path | None:
     """Cut one time-slice ``[start, start+duration)`` out of ``src_path`` via
     ffmpeg, codec-copied, for a coverage retry.
@@ -3649,13 +2879,7 @@ def _cut_audio_segment(src_path: Path, start: float, duration: float) -> Path | 
     return out
 
 
-async def _post_audio(
-    audio_path: Path,
-    *,
-    language: str | None = None,
-    model: str | None = None,
-    timeout: float | None = None,
-) -> dict[str, Any]:
+async def _post_audio(audio_path: Path, *, language: str | None = None) -> dict[str, Any]:
     """POST one audio file to the transcription endpoint, return parsed JSON.
 
     ``language`` (an ISO-639-1-ish code, e.g. ``"de"``) is sent as the
@@ -3674,10 +2898,10 @@ async def _post_audio(
 
     with audio_path.open("rb") as fh:
         files = {"file": (audio_path.name, fh, "application/octet-stream")}
-        data = {"model": model or cfg.model, "response_format": "verbose_json"}
+        data = {"model": cfg.model, "response_format": "verbose_json"}
         if language:
             data["language"] = language
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=None) as client:
             r = await client.post(endpoint, headers=headers, data=data, files=files)
             r.raise_for_status()
             result: dict[str, Any] = r.json()
@@ -3861,6 +3085,18 @@ def _split_audio(
     return chunks
 
 
+# VibeVoice-ASR's fixed non-speech labels. A segment holding only a label is
+# left alone (_is_confirmed_silence relies on it); inside spoken text it is noise.
+_NON_SPEECH_LABEL = re.compile(
+    r"\[(?:Silence|Noise|Music|Human Sounds|Environmental Sounds|Unintelligible Speech)\]"
+)
+
+
+def _strip_non_speech_labels(text: str) -> str:
+    stripped = " ".join(_NON_SPEECH_LABEL.sub(" ", text).split())
+    return stripped or text
+
+
 def _normalise_segments(raw: Any) -> list[dict[str, Any]]:
     """Coerce server's segment list into the ``build_marked_text`` shape.
 
@@ -3878,7 +3114,7 @@ def _normalise_segments(raw: Any) -> list[dict[str, Any]]:
             end = float(seg.get("end", 0.0))
         except (TypeError, ValueError):
             continue
-        text = str(seg.get("text") or "").strip()
+        text = _strip_non_speech_labels(str(seg.get("text") or "").strip())
         if not text:
             continue
         out.append({"start": start, "end": end, "text": text})

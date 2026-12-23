@@ -113,6 +113,8 @@ whisper:
   # 24:56 episode split into 2 chunks of ~748s each purely by the byte cap,
   # and BOTH collapsed into a Whisper hallucination loop. num_chunks becomes
   # max(chunks implied by max_upload_mb, chunks implied by this cap).
+  # Long-context models that need the whole recording (VibeVoice-ASR) work
+  # better with a high value, e.g. 1800.
   max_chunk_seconds: 300
   # Coverage-recheck budget per chunk/whole-file unit now SCALES with that
   # unit's own duration instead of one fixed number for every unit — see
@@ -122,24 +124,6 @@ whisper:
   coverage_recheck_budget_factor: 2.0
   min_coverage_rechecks: 4
   max_coverage_rechecks: 20
-  # OPTIONAL (default off). Upper bound in seconds for ONE first-pass ASR
-  # request: each unit (whole file / chunk) is sent as short requests cut at
-  # pauses and merged back. Fixes language drift on models that can't be
-  # pinned to a language (parakeet-tdt-0.6b-v3 on a German webinar: English
-  # share 8.3% whole-file, 33.9% at 300s, 2.7% at 15s). 0 = off.
-  # request_seconds: 15
-  # OPTIONAL (default off). Second ASR model on the same backend that
-  # re-asks only segments that drifted into English and gaps VAD confirms
-  # hold speech (gaps need vad_model). Its text is kept only if it passes
-  # strict checks; otherwise the original stays.
-  # repair_model: qwen3-1.7b-crispasr
-  # repair_max_seconds: 900   # ceiling on audio re-asked per transcription
-  # OPTIONAL (default off). Second ASR model that re-hears the whole
-  # recording; where it hears a word differently the LLM is asked twice
-  # (options swapped) and the new word is used only if picked both times.
-  # Adds 0.15-0.4x of the recording length. Substitutions only, gaps never filled.
-  # compare_model: qwen3-1.7b-crispasr
-  # compare_max_seconds: 7200   # ceiling on audio compared per transcription
 
 # ---------------------------------------------------------------------------
 # Backend: Gemma 4 E4B (Ollama) — uncomment to switch back from the Qwen3-VL

@@ -531,6 +531,48 @@ These numbers are from one machine against a small, specific set of
 references — a starting point, not a universal ranking. Re-check against
 your own material before committing to a model.
 
+#### Long recordings: VibeVoice-ASR (LocalAI)
+
+[VibeVoice-ASR](https://huggingface.co/microsoft/VibeVoice-ASR) (7B, MIT) is
+a speech LLM that hears up to an hour in one pass, so it uses the context of
+the conversation instead of guessing from a few seconds of sound. It is the
+better choice for talks, webinars and mixed-language speech. Measured
+2026-12-23 on an M1 Max with LocalAI, against `parakeet-cpp-tdt-0.6b-v3`
+helped by a second ASR model and an LLM judge:
+
+| | Parakeet + second model + judge | `vibevoice-crispasr` |
+|---|---|---|
+| WER, Russian (106 s, synthetic voice) | 3.49% | 2.18% |
+| WER, English (78 s, synthetic voice) | 1.3% | 0.87% |
+| 30:28 German webinar, words heard | 5162 | 5444 |
+
+The webinar took 557 s. The cost: about 5 GB of memory between requests and
+10 GB at the peak, and longer segments (median 14 s, versus 3 s), so
+timecodes are coarser.
+
+Install `vibevoice-crispasr` from the LocalAI gallery. **On Apple Silicon add
+the `env` block below to the model's YAML** — without it the engine computes
+attention on the CPU, and an 8-minute file does not finish in 15 minutes
+(130 s with it):
+
+```yaml
+# <LocalAI models dir>/vibevoice-crispasr.yaml
+name: vibevoice-crispasr
+backend: crispasr
+env:
+  CRISPASR_VIBEVOICE_ATTN_PREC: default
+known_usecases: [transcript]
+parameters:
+  model: vibevoice-asr-q4_k.gguf
+```
+
+```yaml
+# tldr.local.yaml
+whisper:
+  model: vibevoice-crispasr
+  max_chunk_seconds: 1800   # keep long recordings in as few pieces as possible
+```
+
 #### Recovering dropped dialogue with VAD (optional, LocalAI only)
 
 Switching to `parakeet-cpp-tdt-0.6b-v3` (above) has one side effect: unlike
@@ -560,33 +602,6 @@ whisper:
   vad_url: ""                 # override; default derives from base_url minus /v1
   vad_max_seconds: 600.0       # per-call budget on seconds of audio VAD examines
 ```
-
-Two more opt-in settings target ASR models that cannot be pinned to a
-language and drift into English (measured with `parakeet-cpp-tdt-0.6b-v3`
-on a German webinar):
-
-```yaml
-whisper:
-  request_seconds: 15                 # 0 (default) = off; first pass as short requests cut at pauses
-  repair_model: qwen3-1.7b-crispasr   # empty (default) = off; re-asks drifted segments + VAD-confirmed gaps
-  repair_max_seconds: 900             # ceiling on audio sent to repair_model per transcription
-  compare_model: qwen3-1.7b-crispasr  # empty (default) = off; second model re-hears everything, LLM judges differences
-  compare_max_seconds: 7200           # ceiling on audio sent to compare_model per transcription
-```
-
-English function-word share by first-pass request length: whole file 8.3%,
-300 s 33.9%, 30 s 12.4%, 15 s 2.7%. Repair brought 15 s down to 0.7%. The
-repair model is never the primary (it invents dialogue on silence); its
-output replaces the original only when it is non-empty, not itself
-drifted, not a repetition loop and not implausibly short, and gaps are
-filled only where VAD confirms speech.
-
-With `compare_model` set, a second model re-hears the whole recording
-(0.15-0.4x of its length extra) and each word it hears differently is put to
-the LLM twice, with the two options swapped. Its words are used only if the
-LLM picks them both times. On a 30 min German recording this fixed 24 of 30
-hand-checked wrong words and broke none of 27 right ones. Only
-substitutions are applied; gaps are never filled.
 
 `silero-vad-ggml` is a ~2 MB model that runs on LocalAI's existing
 `whisper` backend — install it from the model gallery; no extra backend or
