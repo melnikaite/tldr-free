@@ -78,6 +78,24 @@ restores to whatever was about to run, so the row picks up where it was.
 Q&A bypasses this gate (the user is actively waiting). State is in-memory;
 resets on daemon restart.
 
+## Transcribing percent is an estimate
+
+The ASR backend returns each request whole, and one request can cover up
+to `whisper.max_chunk_seconds`, so there is no real mid-request progress.
+`transcribe._call_whisper` times FIRST-PASS requests only (not coverage
+rechecks; clock starts after both locks are held; when two jobs overlap
+only the oldest request's clock runs, because the backend serialises them,
+and neither one's time is learned from), feeds them to the
+`TranscribeProgress` in the `transcribe.progress_tracker` contextvar, and
+sums them into `TranscribeDiagnostics.first_pass_request_seconds` /
+`first_pass_audio_seconds` (persisted in `diagnostics_json`). At job start
+the runner takes the median wall/audio rate of the last few jobs with the
+same whisper model + base_url (`repo.recent_transcribe_diagnostics`); once
+a request finishes, the job's own rate wins. No rate and nothing finished,
+or unknown duration → no percent (never a default rate). Diarization and
+rechecks just hold the last value. Progress failures are logged and
+swallowed; they never break transcription.
+
 `config.workers.cooldown_seconds` (default 0) inserts a sleep between
 consecutive background jobs in both Whisper worker and pipeline tasks —
 useful when running a big backlog overnight on a fanless laptop.

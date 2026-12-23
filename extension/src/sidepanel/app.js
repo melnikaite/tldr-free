@@ -52,6 +52,7 @@ import { PAGE_JOB_KINDS, activeJobKey, searchHandoffKey } from "../lib/active-jo
 import { followScrollToEnd, noteBeforeContentUpdate, programmaticScrollTo, setFollowing } from "../lib/scroll-follow.js";
 import { isPointerHeld, onPointerRelease, patchChildren } from "../lib/live-render.js";
 import { escapeHtml, stringifyError } from "../lib/utils.js";
+import { formatStagePercent, isPercentOnlyUpdate } from "../lib/stage-progress.js";
 import {
   setActiveJob as _chatSetActiveJob,
   peekActiveJob,
@@ -2095,9 +2096,10 @@ function _attachStreamSubscription(job) {
   // reopened panel can explain a parked job the same as a live one.
   const initialDetail = job.queued_reason ?? undefined;
 
-  /** @type {Array<{stage:string, detail:(string|undefined), status:"active"|"done"|"failed", error?:string}>} */
+  /** @type {Array<{stage:string, detail:(string|undefined), status:"active"|"done"|"failed", error?:string, percent?:(number|null)}>} */
   const phases = [];
-  pushOrUpdatePhase(phases, initialStage, initialDetail);
+  const initialPercent = job.progress_percent ?? null;
+  pushOrUpdatePhase(phases, initialStage, initialDetail, initialPercent);
   renderTimeline(timelineEl, phases);
 
   // Restore any text accumulated before this subscription started.
@@ -2108,7 +2110,7 @@ function _attachStreamSubscription(job) {
   let firstDelta = acc.length === 0;
   /** @type {number | null} */
   let rafId = null;
-  setStage(initialStage, initialDetail);
+  setStage(initialStage, initialDetail, initialPercent);
   // Cold-load detail: job.queued_reason (only ever set while
   // status === "queued") reuses the exact same describeQueuedDetail path
   // a live "stage" event drives below — see _renderQueuedHint's docstring.
@@ -2143,8 +2145,19 @@ function _attachStreamSubscription(job) {
   const unsubEvents = eventStream.subscribe((ev) => {
     if (ev.job_id !== job.id) return;
     if (ev.type === "stage") {
-      setStage(ev.stage, ev.detail);
-      pushOrUpdatePhase(phases, ev.stage, ev.detail || undefined);
+      const percent = ev.percent ?? null;
+      setStage(ev.stage, ev.detail, percent);
+      // Not necessarily the last row: a stage resumed after "paused" is reused.
+      const activeIdx = phases.findIndex((p) => p.status === "active");
+      const active = phases[activeIdx];
+      if (percent !== null && isPercentOnlyUpdate(active, ev.stage, ev.detail || undefined)) {
+        // Percent tick: patch the text only — a full renderTimeline would
+        // restart the dots animation every second.
+        active.percent = percent;
+        updatePhasePercent(timelineEl, activeIdx, percent);
+        return;
+      }
+      pushOrUpdatePhase(phases, ev.stage, ev.detail || undefined, percent);
       renderTimeline(timelineEl, phases);
       _renderQueuedHint(job.id, ev.stage, ev.detail);
     } else if (ev.type === "delta") {
@@ -2209,24 +2222,41 @@ function _attachStreamSubscription(job) {
 // Phase timeline — accumulating list of stages with done/active/failed icons.
 // ---------------------------------------------------------------------------
 
-function pushOrUpdatePhase(phases, stage, detail) {
-  // Mark every previously-active phase as done before appending/updating.
+function pushOrUpdatePhase(phases, stage, detail, percent = null) {
+  // Mark every previously-active phase as done before appending/updating;
+  // a finished phase drops its (estimated) percent.
   for (const p of phases) {
-    if (p.status === "active") p.status = "done";
+    if (p.status === "active") { p.status = "done"; p.percent = null; }
   }
   const existing = phases.find((p) => p.stage === stage);
   if (existing) {
     if (detail !== undefined) existing.detail = detail;
     existing.status = "active";
+    existing.percent = percent;
   } else {
-    phases.push({ stage, detail, status: "active" });
+    phases.push({ stage, detail, status: "active", percent });
   }
 }
 
 function markAllDone(phases) {
   for (const p of phases) {
-    if (p.status === "active") p.status = "done";
+    if (p.status === "active") { p.status = "done"; p.percent = null; }
   }
+}
+
+/** Set/clear the "~42%" text of the phase row at ``index`` in place. */
+function updatePhasePercent(container, index, percent) {
+  const li = container?.children[index];
+  if (!li) return;
+  const text = formatStagePercent(percent);
+  let el = li.querySelector(".phase-percent");
+  if (!text) { el?.remove(); return; }
+  if (!el) {
+    el = document.createElement("span");
+    el.className = "phase-detail phase-percent";
+    li.querySelector(".phase-label")?.after(el);
+  }
+  el.textContent = text;
 }
 
 function markActiveFailed(phases, error) {
@@ -2261,6 +2291,14 @@ function renderTimeline(container, phases) {
     label.className = "phase-label";
     label.textContent = phaseLabel(p.stage);
     li.appendChild(label);
+
+    const pct = p.status === "active" ? formatStagePercent(p.percent) : "";
+    if (pct) {
+      const pctEl = document.createElement("span");
+      pctEl.className = "phase-detail phase-percent";
+      pctEl.textContent = pct;
+      li.appendChild(pctEl);
+    }
 
     if (p.status === "failed" && p.error) {
       const err = document.createElement("span");
@@ -2311,8 +2349,12 @@ async function loadHistory(jobId) {
   }
 }
 
-/** @param {string | null} stage @param {string | null | undefined} [detail] */
-function setStage(stage, detail) {
+/**
+ * @param {string | null} stage
+ * @param {string | null | undefined} [detail]
+ * @param {number | null | undefined} [percent] - estimated, shown as "~42%"
+ */
+function setStage(stage, detail, percent) {
   if (!stageBadgeEl) return;
   if (!stage) {
     stageBadgeEl.classList.add("hidden");
@@ -2320,7 +2362,9 @@ function setStage(stage, detail) {
     return;
   }
   stageBadgeEl.classList.remove("hidden");
-  stageBadgeEl.textContent = detail ? `${stage} · ${detail}` : stage;
+  const pct = formatStagePercent(percent);
+  const base = pct ? `${stage} ${pct}` : stage;
+  stageBadgeEl.textContent = detail ? `${base} · ${detail}` : base;
 }
 
 // Monotonic token guarding _renderQueuedHint's async tail (see below): a

@@ -65,7 +65,7 @@ from src.api.schemas import (
 )
 from src.storage import bundle, repo
 from src.workers import deixis, frames, pipeline, qa_turns, timecodes, youtube
-from src.workers.broker import get_stream_buffer
+from src.workers.broker import get_stage_percent, get_stream_buffer
 from src.workers.deixis import DeixisCategory
 from src.workers.errors import FrameExtractionError
 from src.workers.queue import get_queue
@@ -146,6 +146,7 @@ def _to_summary(job: Any) -> JobSummary:
         title=job.title,
         duration_seconds=job.duration_seconds,
         progress_stage=job.progress_stage,
+        progress_percent=get_stage_percent(job.id),
         transcript_source=(
             TranscriptSource(job.transcript_source) if job.transcript_source else None
         ),
@@ -492,6 +493,7 @@ def _to_details(job: Any) -> JobDetails:
         title=job.title,
         duration_seconds=job.duration_seconds,
         progress_stage=job.progress_stage,
+        progress_percent=get_stage_percent(job.id),
         transcript_source=(
             TranscriptSource(job.transcript_source) if job.transcript_source else None
         ),

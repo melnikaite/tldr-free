@@ -16,12 +16,14 @@ problem the transcript-tab UI needs to solve. ``verbose_json`` returns
 segments and language in one shot, so we make a single request and get
 exactly what the downstream code needs.
 
-Trade-off: we lose mid-transcription UI progress (the previous stream
-form gave a chunk every 30 s of audio). Whisper-turbo on mlx is ~1×
-realtime, so the daemon publishes a single ``transcribing`` stage and
-the Library row sits on it until the call returns. The user explicitly
-chose accuracy of timestamps over real-time progress; if that flips, we
-synthesise an elapsed-vs-expected timer here without changing callers.
+Trade-off: the backend gives no mid-request progress (a request's result
+arrives all at once, and one request may cover up to
+``whisper.max_chunk_seconds`` of audio). The ``transcribing`` stage's
+percent is therefore an ESTIMATE: ``_call_whisper`` reports each
+first-pass request's start/finish to the ``TranscribeProgress`` set via
+``progress_tracker`` (see ``workers/transcribe_progress.py``), and the
+measured wall/audio seconds are persisted on ``TranscribeDiagnostics`` so
+the next job with the same model starts from a learned rate.
 
 The mlx-server side timeout (``queue_timeout`` in
 ``~/.mlx-server/config.yaml``) must be ≥ expected transcription wall
@@ -251,12 +253,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import logging
 import math
 import os
 import re
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -268,6 +272,7 @@ from src.config import get_config
 from src.llm import languages
 from src.workers import vad
 from src.workers.timecodes import collapse_repeated_segments
+from src.workers.transcribe_progress import TranscribeProgress
 
 log = logging.getLogger(__name__)
 
@@ -294,11 +299,64 @@ def _global_whisper_lock() -> asyncio.Semaphore:
     return asyncio.Semaphore(n)
 
 
+# Progress estimator for the current job's transcription, set by runner.py
+# (contextvar: each job runs in its own task). None = nobody is watching.
+progress_tracker: contextvars.ContextVar[TranscribeProgress | None] = contextvars.ContextVar(
+    "transcribe_progress_tracker", default=None
+)
+
+
+def _progress_call(tracker: TranscribeProgress | None, method: str, *args: float) -> None:
+    if tracker is None:
+        return
+    try:
+        getattr(tracker, method)(*args)
+    except Exception:  # noqa: BLE001 — progress is cosmetic, never break ASR
+        log.warning("transcribe: progress tracker %s failed", method, exc_info=True)
+
+
+@dataclass(eq=False)
+class _FirstPassRequest:
+    """One first-pass request currently at the backend."""
+
+    tracker: TranscribeProgress | None
+    audio_seconds: float
+    # Never shared the backend with another job's first-pass request, so its
+    # wall time is a fair speed sample.
+    alone: bool = True
+
+
+# In arrival order. The backend works through concurrent requests one by one
+# (see _global_whisper_lock), so only the oldest one's progress clock runs;
+# the next one's starts when the oldest leaves.
+_first_pass_requests: list[_FirstPassRequest] = []
+
+
+def _first_pass_enter(req: _FirstPassRequest) -> None:
+    if _first_pass_requests:
+        req.alone = False
+        for other in _first_pass_requests:
+            other.alone = False
+    else:
+        _progress_call(req.tracker, "request_started", req.audio_seconds)
+    _first_pass_requests.append(req)
+
+
+def _first_pass_leave(req: _FirstPassRequest) -> None:
+    was_oldest = _first_pass_requests[0] is req
+    _first_pass_requests.remove(req)
+    if was_oldest and _first_pass_requests:
+        oldest = _first_pass_requests[0]
+        _progress_call(oldest.tracker, "request_started", oldest.audio_seconds)
+
+
 async def _call_whisper(
     per_job_lock: asyncio.Semaphore,
     audio_path: Path,
     *,
     language: str | None = None,
+    first_pass_audio_seconds: float | None = None,
+    diagnostics: TranscribeDiagnostics | None = None,
 ) -> dict[str, Any]:
     """Gate one ``_post_audio`` call through both semaphores: the per-job
     lock first (never contended in practice — see below), then the global
@@ -318,9 +376,32 @@ async def _call_whisper(
     request per call to ``transcribe_audio`` (the first one). Every caller
     after that pins whatever language got detected — see the module
     docstring's "Language is detected once per call, then pinned" section.
+
+    ``first_pass_audio_seconds`` marks a FIRST-PASS request (the whole file
+    or one chunk, never a coverage recheck) covering that much audio: its
+    wall time — measured only once both locks are held, and only if no other
+    job's first-pass request overlapped it — feeds the progress estimate and
+    ``diagnostics.first_pass_*`` (the learned rate).
     """
     async with per_job_lock, _global_whisper_lock():
-        return await _post_audio(audio_path, language=language)
+        if first_pass_audio_seconds is None or first_pass_audio_seconds <= 0:
+            return await _post_audio(audio_path, language=language)
+        req = _FirstPassRequest(progress_tracker.get(), first_pass_audio_seconds)
+        _first_pass_enter(req)
+        started = time.monotonic()
+        try:
+            payload = await _post_audio(audio_path, language=language)
+        except BaseException:
+            _progress_call(req.tracker, "request_failed")
+            raise
+        finally:
+            _first_pass_leave(req)
+        wall = time.monotonic() - started if req.alone else 0.0
+        _progress_call(req.tracker, "request_finished", first_pass_audio_seconds, wall)
+        if diagnostics is not None and req.alone:
+            diagnostics.first_pass_request_seconds += wall
+            diagnostics.first_pass_audio_seconds += first_pass_audio_seconds
+        return payload
 
 
 @dataclass
@@ -505,6 +586,12 @@ class TranscribeDiagnostics:
     non_speech_span_total_seconds: float = 0.0
     whisper_backend_base_url: str | None = None
     whisper_model: str | None = None
+    # Summed wall seconds / audio seconds of FIRST-PASS requests only (no
+    # coverage rechecks, no lock waiting, no overlap with another job) — the learned
+    # speed the next job's transcribing-percent estimate starts from (see
+    # workers/transcribe_progress.py). 0.0 when nothing was measured.
+    first_pass_request_seconds: float = 0.0
+    first_pass_audio_seconds: float = 0.0
     yt_dlp_version: str | None = None
     # Set when the single-request path (chosen because the file's size was
     # within _upload_budget_bytes()) still got HTTP 413 back from the
@@ -1114,7 +1201,13 @@ async def _transcribe_whole(
     metadata is absent and the backend doesn't self-report, this stays
     unpinned and every recheck auto-detects independently, exactly as
     before language pinning existed at all."""
-    payload = await _call_whisper(per_job_lock, audio_path, language=metadata_language)
+    payload = await _call_whisper(
+        per_job_lock,
+        audio_path,
+        language=metadata_language,
+        first_pass_audio_seconds=total_duration,
+        diagnostics=diagnostics,
+    )
     result = _parse_payload(payload, total_duration=total_duration)
     pinned_language, provenance = _bootstrap_language(
         payload, result, metadata_language=metadata_language
@@ -1295,7 +1388,13 @@ async def _transcribe_chunked(
             # here — is what makes the per-job semaphore never contended in
             # practice (see _call_whisper's docstring); it's still acquired
             # explicitly on every call rather than relied on implicitly.
-            payload = await _call_whisper(per_job_lock, chunk_path, language=pinned_language)
+            payload = await _call_whisper(
+                per_job_lock,
+                chunk_path,
+                language=pinned_language,
+                first_pass_audio_seconds=min(chunk_seconds, duration - offset),
+                diagnostics=diagnostics,
+            )
             part = _parse_payload(payload, total_duration=chunk_seconds)
             if idx == 0:
                 pinned_language, language_provenance = _bootstrap_language(

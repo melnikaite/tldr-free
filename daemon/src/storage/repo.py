@@ -43,6 +43,7 @@ from src.storage.db import (
     session_scope,
     utcnow,
 )
+from src.workers.broker import get_stage_percent
 
 log = logging.getLogger(__name__)
 
@@ -638,6 +639,7 @@ def job_summary_dict(job: Job) -> dict[str, Any]:
         "title": job.title,
         "duration_seconds": job.duration_seconds,
         "progress_stage": job.progress_stage,
+        "progress_percent": get_stage_percent(job.id),
         "transcript_source": job.transcript_source,
         "transcript_language": getattr(job, "transcript_language", None),
         "created_at": job.created_at.isoformat() if job.created_at else None,
@@ -645,6 +647,29 @@ def job_summary_dict(job: Job) -> dict[str, Any]:
         "updated_at": job.updated_at.isoformat() if job.updated_at else None,
         "completed_at": job.completed_at.isoformat() if job.completed_at else None,
     }
+
+
+def recent_transcribe_diagnostics(limit: int = 50) -> list[dict[str, Any]]:
+    """Parsed ``diagnostics_json`` of the most recently completed jobs
+    (newest first) that have one — read by the transcribing-percent
+    estimate (workers/transcribe_progress.py) to learn the ASR speed.
+    Rows that don't parse are skipped."""
+    with session_scope() as session:
+        rows = session.exec(
+            select(Job.diagnostics_json)
+            .where(Job.diagnostics_json.is_not(None))  # type: ignore[union-attr]
+            .order_by(Job.completed_at.desc())  # type: ignore[union-attr]
+            .limit(limit)
+        ).all()
+    out: list[dict[str, Any]] = []
+    for raw in rows:
+        try:
+            parsed = json.loads(raw) if raw else None
+        except (TypeError, ValueError):
+            continue
+        if isinstance(parsed, dict):
+            out.append(parsed)
+    return out
 
 
 def list_translations(job_id: str) -> list[Any]:

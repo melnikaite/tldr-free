@@ -8,8 +8,9 @@ separately gated (global + per-job semaphores in ``transcribe.py``) so pool
 size and network concurrency are independent knobs. Each item:
     1. yt-dlp audio download → broker stage("downloading")
     2. mlx /v1/audio/transcriptions (verbose_json, one HTTP call)
-       → broker stage("transcribing") once; the call returns when the
-       whole file is done. See workers/transcribe.py for why we don't
+       → broker stage("transcribing"), then re-published with an
+       estimated ~percent (workers/transcribe_progress.py) while the
+       request(s) run. See workers/transcribe.py for why we don't
        stream chunks any more (we need real segments + language for the
        transcript-tab UI and the streaming endpoint doesn't expose them).
     3. assemble raw_text from segments → broker stage("ready")
@@ -36,7 +37,7 @@ from src.api.schemas import JobStatus, TranscriptSource
 from src.config import get_config
 from src.llm import degeneration, languages
 from src.llm import summary as llm_summary
-from src.workers import diarize, timecodes, transcribe, youtube
+from src.workers import diarize, timecodes, transcribe, transcribe_progress, youtube
 from src.workers.broker import (
     delta_event,
     done_event,
@@ -49,6 +50,27 @@ from src.workers.log_context import reset_job_id, set_job_id
 from src.workers.queue import WhisperQueue
 
 log = logging.getLogger(__name__)
+
+
+def _learned_transcribe_rate(repo_module: object) -> float | None:
+    """Median wall/audio rate of recent jobs on the same whisper model and
+    backend, or None. Never raises: progress is cosmetic."""
+    try:
+        cfg = get_config().whisper
+        reader = getattr(repo_module, "recent_transcribe_diagnostics", None)
+        if reader is None:
+            return None
+        rates = [
+            transcribe_progress.rate_from_diagnostics(
+                diag, model=cfg.model, base_url=cfg.base_url
+            )
+            for diag in reader()
+        ]
+        valid = [r for r in rates if r is not None][: transcribe_progress.HISTORY_JOBS]
+        return transcribe_progress.median_rate(valid)
+    except Exception:  # noqa: BLE001
+        log.warning("runner: reading learned transcribe rate failed", exc_info=True)
+        return None
 
 # Floor for kind=media; the extension's video chips use a stricter 60 s
 # (extension/src/lib/page-videos.js MIN_VIDEO_SECONDS).
@@ -441,11 +463,25 @@ async def _process_one(
             status=JobStatus.RUNNING.value,
             progress_stage="transcribing",
         )
-        # No mid-transcription percent any more — verbose_json is one HTTP
-        # roundtrip per file (server side mlx_whisper handles batching
-        # internally) so we publish the stage once and let the Library row
-        # sit on it until the call returns. See workers/transcribe.py.
+        # The backend gives no mid-request progress, so the percent is an
+        # estimate (workers/transcribe_progress.py): a ticker republishes
+        # the stage with ~percent whenever its integer value changes. It is
+        # always stopped before this block exits, so no late "transcribing"
+        # event can follow the next stage.
         broker.publish(task_job_id, stage_event("transcribing"))
+        progress = transcribe_progress.TranscribeProgress(
+            audio_duration, _learned_transcribe_rate(repo_module)
+        )
+        progress_token = transcribe.progress_tracker.set(progress)
+        ticker = asyncio.create_task(
+            transcribe_progress.run_ticker(
+                progress,
+                lambda pct: broker.publish(
+                    task_job_id, stage_event("transcribing", percent=pct)
+                ),
+                interval=transcribe_progress.TICK_SECONDS,
+            )
+        )
 
         # Publisher-declared language (yt-dlp's `language`/
         # `original_language` metadata field — see
@@ -461,11 +497,15 @@ async def _process_one(
         # itself (_normalize_metadata_language), same as the post-
         # transcription backfill below already relies on for
         # `languages.short_lang_code`.
-        whisper_result = await transcribe.transcribe_audio(
-            audio_path,
-            total_duration=audio_duration,
-            metadata_language=metadata.get("language"),
-        )
+        try:
+            whisper_result = await transcribe.transcribe_audio(
+                audio_path,
+                total_duration=audio_duration,
+                metadata_language=metadata.get("language"),
+            )
+        finally:
+            await transcribe_progress.stop_ticker(ticker)
+            transcribe.progress_tracker.reset(progress_token)
         transcribe_done = True
 
         # Non-sensitive diagnostic record of this transcription attempt —

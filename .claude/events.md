@@ -28,6 +28,16 @@ stall fetches once you open per-job SSEs in parallel.
 - Job-list — `job_event(action, job)` where `action ∈ {created, updated, deleted}`
 - Workers state — `workers_event({paused, queue_size, running})`
 
+`AIStageEvent.percent` (optional, key present only when set) is an
+ESTIMATED percent of the stage — today only `transcribing`
+(`workers/transcribe_progress.py`): a ticker in `runner.py` republishes
+the stage at most ~1/s, only when the integer changes, never 100 while
+running, and is always stopped before the next stage is published. The
+broker keeps the latest value in memory (`_stage_percents`, dropped on any
+other stage / done / error) and `JobSummary`/`JobDetails`/`job_event`
+expose it as `progress_percent`. No `job` event per tick: the Library
+subscribes to `stage` and patches one badge in place.
+
 `AIFramesEvent` (`{"type": "frames", "items": [FrameRef, ...]}`) is QA-only
 and rides the same `/ai/stream` connection as the token deltas, not a
 separate stream. It's emitted at most once per QA turn — after the LOOK

@@ -54,6 +54,17 @@ def _clear_stream_buffer(job_id: str) -> None:
     _stream_buffers.pop(job_id, None)
 
 
+# Latest estimated percent of the running stage (only ``transcribing``
+# carries one today), so GET /jobs and job events can show it to a panel
+# opened mid-way. In memory only; dropped as soon as the job publishes any
+# other stage, or finishes / fails.
+_stage_percents: dict[str, int] = {}
+
+
+def get_stage_percent(job_id: str) -> int | None:
+    return _stage_percents.get(job_id)
+
+
 class JobEventBroker:
     """Per-job event publisher with stream replay buffer.
 
@@ -75,12 +86,20 @@ class JobEventBroker:
             _stream_buffers[job_id] = _stream_buffers.get(job_id, "") + event.get("delta", "")
         elif event_type in ("done", "error"):
             _clear_stream_buffer(job_id)
+            _stage_percents.pop(job_id, None)
+        if event_type == "stage":
+            percent = event.get("percent")
+            if isinstance(percent, int):
+                _stage_percents[job_id] = percent
+            else:
+                _stage_percents.pop(job_id, None)
 
         _event_broker.publish({**event, "job_id": job_id})
 
     def reset(self) -> None:
         """Test helper — clear replay buffers."""
         _stream_buffers.clear()
+        _stage_percents.clear()
 
 
 class EventBroker:
@@ -138,8 +157,15 @@ def reset_broker() -> None:
 # ---------------------------------------------------------------------------
 
 
-def stage_event(stage: str, detail: str | None = None) -> dict[str, Any]:
-    return {"type": "stage", "stage": stage, "detail": detail}
+def stage_event(
+    stage: str, detail: str | None = None, percent: int | None = None
+) -> dict[str, Any]:
+    """``percent`` — optional estimated progress of the stage (0..99); the
+    key is only present when set, so other stages' payloads are unchanged."""
+    event: dict[str, Any] = {"type": "stage", "stage": stage, "detail": detail}
+    if percent is not None:
+        event["percent"] = percent
+    return event
 
 
 def delta_event(delta: str) -> dict[str, Any]:

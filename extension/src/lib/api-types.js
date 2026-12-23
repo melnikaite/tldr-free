@@ -102,6 +102,8 @@
  * @property {string | null} title
  * @property {number | null} duration_seconds
  * @property {string | null} progress_stage
+ * @property {number | null} [progress_percent] - in-memory estimate of the
+ *   running stage's percent (transcribing only); null when unknown.
  * @property {TranscriptSource | null} transcript_source
  * @property {number | null} [transcript_missing_seconds] - estimated seconds
  *   of source audio Whisper never reliably transcribed after retrying (see
@@ -595,6 +597,8 @@
  * @property {"stage"} type
  * @property {string} stage   - free-form: "queued" | "extracting" | "transcribing" | "ready" | "summarizing" | "thinking" | ...
  * @property {string | null} [detail]
+ * @property {number | null} [percent] - estimated percent of the stage
+ *   (only "transcribing" sets it; never 100 while running). Absent otherwise.
  */
 
 /**

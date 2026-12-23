@@ -11,12 +11,14 @@
 import { daemon } from "../lib/daemon-client.js";
 import { openEventStream } from "../lib/event-stream.js";
 import { escapeHtml, formatApproxDuration, stringifyError } from "../lib/utils.js";
+import { withStagePercent } from "../lib/stage-progress.js";
 import { openSidePanel } from "../lib/browser-compat.js";
 import { activeJobKey, searchHandoffKey } from "../lib/active-job.js";
 
 // Library only renders status badges + queue counter — skip the high-volume
-// stage/delta chatter from running pipelines.
-const eventStream = openEventStream({ types: ["job", "workers", "done", "error"] });
+// `delta` chatter from running pipelines. `stage` is subscribed only for the
+// transcribing percent (~1/s at most), patched into one badge in place.
+const eventStream = openEventStream({ types: ["job", "workers", "done", "error", "stage"] });
 
 /** @import { JobImportResponse, JobSummary, JobStatus } from "../lib/api-types.js" */
 
@@ -357,8 +359,36 @@ eventStream.subscribe((event) => {
     handleJobEvent(event);
   } else if (event.job_id && (event.type === "done" || event.type === "error")) {
     patchJobInPlace(event);
+  } else if (event.job_id && event.type === "stage") {
+    patchStagePercent(event);
   }
 });
+
+/**
+ * Transcribing percent tick: update the row's data and its badge only —
+ * no list re-render, no refetch. Stage CHANGES still arrive as `job`
+ * events (update_status), so anything but "transcribing" just clears the
+ * percent here.
+ * @param {{job_id: string, stage: string, percent?: number | null}} event
+ */
+function patchStagePercent(event) {
+  const j = allJobs.find((x) => x.id === event.job_id);
+  if (!j || j.status !== "running") return;
+  const percent = event.stage === "transcribing" ? (event.percent ?? null) : null;
+  if (j.progress_stage === "transcribing" || event.stage === "transcribing") {
+    if ((j.progress_percent ?? null) === percent && j.progress_stage === event.stage) return;
+    if (event.stage === "transcribing") j.progress_stage = "transcribing";
+    j.progress_percent = percent;
+    const badge = document.querySelector(
+      `tr[data-id="${CSS.escape(j.id)}"] .status-badge`,
+    );
+    if (badge) {
+      const { label, cls } = renderStatusBadge(j);
+      badge.className = `status-badge status-${cls}`;
+      badge.innerHTML = label;
+    }
+  }
+}
 
 /**
  * Insert / update / remove a row based on a job event from the daemon.
@@ -387,8 +417,8 @@ function handleJobEvent(event) {
 
 /**
  * Patch local row from a done/error event so the status badge reflects
- * pipeline completion without a fetch. Stage transitions are intentionally
- * excluded from the Library subscription (server filters them out).
+ * pipeline completion without a fetch. Stage transitions themselves arrive
+ * as `job` events; `stage` events only feed patchStagePercent.
  * @param {{type: string, job_id: string, error?: string}} event
  */
 function patchJobInPlace(event) {
@@ -397,9 +427,11 @@ function patchJobInPlace(event) {
   if (event.type === "done") {
     j.status = /** @type {JobStatus} */ ("done");
     j.progress_stage = null;
+    j.progress_percent = null;
   } else if (event.type === "error") {
     j.status = /** @type {JobStatus} */ ("failed");
     j.progress_stage = null;
+    j.progress_percent = null;
   }
   render();
 }
@@ -536,7 +568,10 @@ function renderStatusBadge(j) {
   if (j.status === "running" && j.progress_stage) {
     const cls = j.progress_stage === "paused" ? "paused" : "running";
     return {
-      label: escapeHtml(STAGE_LABELS[j.progress_stage] || j.progress_stage),
+      label: escapeHtml(withStagePercent(
+        STAGE_LABELS[j.progress_stage] || j.progress_stage,
+        j.progress_stage === "transcribing" ? j.progress_percent : null,
+      )),
       cls,
     };
   }

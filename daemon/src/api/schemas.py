@@ -262,6 +262,9 @@ class JobSummary(BaseModel):
     title: str | None
     duration_seconds: int | None
     progress_stage: str | None     # "extracting" | "transcribing" | "summarizing" | None when idle/done
+    # Estimated percent of ``progress_stage`` (in memory, transcribing only);
+    # None when unknown or the stage has no estimate.
+    progress_percent: int | None = None
     transcript_source: TranscriptSource | None
     # Estimated seconds of the source audio Whisper never reliably
     # transcribed, after retrying (see daemon/src/workers/transcribe.py's
@@ -864,6 +867,9 @@ class AIStageEvent(BaseModel):
     type: Literal["stage"] = "stage"
     stage: str
     detail: str | None = None
+    # Estimated percent of the stage (only "transcribing" sets it; see
+    # workers/transcribe_progress.py). Never 100 while the stage runs.
+    percent: int | None = None
 
 
 class AIDeltaEvent(BaseModel):
