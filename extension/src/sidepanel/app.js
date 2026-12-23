@@ -876,7 +876,7 @@ async function handleExtractionError(rawError) {
  *   re-clicking summarize on a deduped URL) won't fire a second time, so
  *   the panel could miss a re-show. The broadcast always fires.
  *
- * @param {{jobId?:string, url?:string, shouldSwitch?:boolean, windowId?:number}} msg
+ * @param {{jobId?:string, url?:string, shouldSwitch?:boolean, windowId?:number, existing?:boolean}} msg
  */
 async function handleJobCreated(msg) {
   if (msg.jobId && msg.url) {
@@ -886,8 +886,27 @@ async function handleJobCreated(msg) {
   if (!msg.jobId || !msg.shouldSwitch) return;
   // Switch only when addressed to this panel's window.
   if (!(await _isMyWindow(msg.windowId))) return;
-  if (peekActiveJob()?.id === msg.jobId) return;  // already showing it
-  await loadAndRender(msg.jobId);
+  await _showOpenedJob(msg.jobId, msg);
+}
+
+/**
+ * Show the job a toolbar click / tab-sync record points at. When it was
+ * already finished (``existing``: the click only reopened the panel), the
+ * video chip's job last chosen on that page wins, same as on a tab switch
+ * (handleSetActiveTab) and in bootstrap — otherwise reopening the panel
+ * would always land on the page's own summary.
+ * @param {string} jobId
+ * @param {{ url?: string | null, existing?: boolean }} from
+ */
+async function _showOpenedJob(jobId, { url, existing }) {
+  let id = jobId;
+  if (existing && url) {
+    const seq = _loadSeq;
+    id = (await _rememberedPageJob(url)) || jobId;
+    if (seq !== _loadSeq) return;  // bootstrap / a tab switch decided meanwhile
+  }
+  if (peekActiveJob()?.id === id) return;  // already showing it
+  await loadAndRender(id);
 }
 
 eventStream.subscribe((event) => {
@@ -970,9 +989,8 @@ chrome.storage.onChanged.addListener((changes, area) => {
     // Tab sync re-pointing at the page job while a video chip of that same
     // page is shown — not a real switch.
     if (_selectedChip && _selectedChip !== "page" && id === _jobIdByKey.get(_chipPageUrl)) return;
-    // Already showing it (the broadcast usually got here first).
-    if (peekActiveJob()?.id === id) return;
-    loadAndRender(id).catch((e) => console.error("[TLDR] storage.onChanged", e));
+    // Already showing it (the broadcast usually got here first) is a no-op.
+    _showOpenedJob(id, change.newValue).catch((e) => console.error("[TLDR] storage.onChanged", e));
   }).catch(() => {});
 });
 
@@ -983,7 +1001,7 @@ bootstrap().catch((e) => {
 
 async function bootstrap() {
   const windowId = await _windowIdReady;
-  /** @type {{jobId?: string | null, url?: string | null} | undefined} */
+  /** @type {{jobId?: string | null, url?: string | null, existing?: boolean} | undefined} */
   let state;
   /** @type {unknown} */
   let handoff;
@@ -1016,8 +1034,9 @@ async function bootstrap() {
   }
   // The tab-sync record for this very page (not a job the reader just
   // created / opened from the Library): the video chip's job last chosen
-  // on this page (persisted, survives a browser restart) wins.
-  if (!handoff && tabPageUrl && (!state || state.url === tabPageUrl)) {
+  // on this page (persisted, survives a browser restart) wins. Not over a
+  // page job a toolbar click just started (existing === false).
+  if (!handoff && tabPageUrl && (!state || (state.url === tabPageUrl && state.existing !== false))) {
     const remembered = await _rememberedPageJob(tabPageUrl);
     if (remembered) activeJobId = remembered;
   }

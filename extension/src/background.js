@@ -745,6 +745,10 @@ async function handleExtractedYouTube(msg, sourceTabId) {
  * place even if `chrome.storage.onChanged` doesn't fire (e.g. value already
  * matches; same-value sets are not guaranteed to notify).
  *
+ * ``existing`` marks a deduped POST that returned an already finished job:
+ * nothing was started, the reader merely (re)opened the panel, so the panel
+ * may show the video they last had open on this page instead.
+ *
  * @param {JobCreateRequest} req
  * @param {number|null} sourceTabId
  */
@@ -774,17 +778,19 @@ async function submitJob(req, sourceTabId) {
     }
   }
 
+  const existing = resp.status === "done";
   await broadcast({
     type: "job-created",
     jobId: resp.id,
     url: req.url,
     shouldSwitch,
     windowId,
+    existing,
   });
 
   if (shouldSwitch && windowId != null) {
     await chrome.storage.session.set({
-      [activeJobKey(windowId)]: { jobId: resp.id, url: req.url },
+      [activeJobKey(windowId)]: { jobId: resp.id, url: req.url, existing },
     });
   }
 }

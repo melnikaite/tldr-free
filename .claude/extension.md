@@ -586,7 +586,10 @@ close/reopen, page reload or browser restart. State lives in the daemon
 - per page URL (`GET/PUT /view-state/page`): the job last chosen by a chip
   click (null = the page itself). `bootstrap` (only when the session state is
   the tab-sync record for this page, no Library hand-over) and set-active-tab
-  phase 2 load it instead of the page job.
+  phase 2 load it instead of the page job. So does a toolbar click whose
+  `POST /jobs` was deduped to a finished job (`existing: true` in
+  `job-created` and `activeJob:<windowId>`): it only reopened the panel. A
+  page job the click really started (`existing: false`) is always shown.
 
 Glue in `sidepanel/resume.js`, pure decisions in `lib/view-state.js`
 (tests: `tests/view-state.test.mjs`).
