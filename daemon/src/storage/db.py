@@ -229,7 +229,7 @@ class TranscriptTranslation(SQLModel, table=True):
     parent Job.
 
     Status flow: ``queued`` → ``running`` → ``done`` | ``partial`` | ``failed``.
-    ``text`` is populated on ``done`` AND ``partial``; ``error`` on
+    ``text`` is meaningful on ``done`` AND ``partial``; ``error`` on
     ``partial`` AND ``failed``. ``progress_percent`` is updated mid-group
     so the UI shows movement without partial text leaking out (we render
     a spinner + percent, not the streaming tokens — per the agreed UX).
@@ -245,10 +245,14 @@ class TranscriptTranslation(SQLModel, table=True):
     text) but flags it visually and offers it to "Retry all" alongside
     ``failed``.
 
+    ``text`` may ALSO be set on ``queued``/``running``/``failed`` rows: the
+    translator checkpoints it after each group and keeps it across retries
+    so a rerun continues instead of starting over. Anything that
+    shows ``text`` must gate on ``status in ("done", "partial")``.
+
     Restart-safety: rows left in ``running`` at daemon startup are
-    re-enqueued by ``re_enqueue_pending`` because we have the source text
-    and the target language code — everything needed to continue from
-    scratch (we don't checkpoint partial output mid-group).
+    re-enqueued by ``re_enqueue_running_on_startup``; the worker continues
+    from the checkpointed ``text`` (at most the in-flight group is redone).
     """
 
     __tablename__ = "transcript_translation"

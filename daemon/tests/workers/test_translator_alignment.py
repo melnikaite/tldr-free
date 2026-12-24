@@ -3,7 +3,7 @@
 - ``_align_translation`` (marker-based line alignment, degeneration check,
   markerless fallback)
 - ``_stream_group`` (the streaming repetition-loop guard)
-- ``_translate_group`` (bisection + leaf fallback + call-budget exhaustion)
+- ``_translate_group`` (bisection + leaf fallback + work-budget exhaustion)
 - end-to-end through ``_run``: a run with some fallback lines settles on
   ``status="partial"`` with a populated ``error``.
 
@@ -266,7 +266,7 @@ async def test_translate_group_full_echo_goes_to_fallback_not_silently_accepted(
     monkeypatch.setattr(llm_client, "stream_complete", echo_stream)
 
     lines = _lines(8)
-    budget = translator._CallBudget(50)
+    budget = None
     output, fallback_count = await translator._translate_group(
         lines, _RU, _PROMPT, depth=0, budget=budget, source_lang="en",
     )
@@ -367,7 +367,7 @@ async def test_bisection_boundary_tracks_content_not_halving(
     from src.llm import client as llm_client
     monkeypatch.setattr(llm_client, "stream_complete", stub)
 
-    budget = translator._CallBudget(1000)
+    budget = None
     output, _fallback_count = await translator._translate_group(
         lines, _RU, _PROMPT, depth=0, budget=budget, source_lang="en",
     )
@@ -449,7 +449,7 @@ async def test_stream_group_does_not_abort_a_faithful_long_repeat(
 
 
 # ---------------------------------------------------------------------------
-# _translate_group — bisection + leaf fallback + call budget
+# _translate_group — bisection + leaf fallback + work budget
 # ---------------------------------------------------------------------------
 
 
@@ -463,8 +463,16 @@ def _transcript_section(prompt: str) -> str:
     transcript back out, mirroring what a real backend receives."""
     marker = "Input transcript:\n"
     if marker in prompt:
-        return prompt.split(marker, 1)[1]
-    return prompt
+        prompt = prompt.split(marker, 1)[1]
+    return _unannotate(prompt)
+
+
+def _unannotate(text: str) -> str:
+    """Undo the translator's mid-sentence "…" annotation so stubs can echo
+    source lines back unchanged (the real model sees the annotation; the
+    tests here are about alignment, not about it)."""
+    text = re.sub(r"(?m)^(\[[\d:]+\]) … ", r"\1 ", text)
+    return re.sub(r"(?m) …$", "", text)
 
 
 @pytest.mark.asyncio
@@ -496,7 +504,7 @@ async def test_bisection_isolates_a_single_failing_line(
     monkeypatch.setattr(llm_client, "stream_complete", fake_stream)
 
     lines = _lines(8)
-    budget = translator._CallBudget(50)
+    budget = None
     output, fallback_count = await translator._translate_group(
         lines, _RU, _PROMPT, depth=0, budget=budget,
     )
@@ -557,7 +565,7 @@ async def test_bisection_reaches_single_line_granularity_on_real_sized_group(
     from src.llm import client as llm_client
     monkeypatch.setattr(llm_client, "stream_complete", fake_stream)
 
-    budget = translator._CallBudget(200)
+    budget = None
     output, fallback_count = await translator._translate_group(
         lines, _RU, _PROMPT, depth=0, budget=budget,
     )
@@ -593,7 +601,7 @@ async def test_translate_group_faithful_long_repeat_does_not_bisect(
     from src.llm import client as llm_client
     monkeypatch.setattr(llm_client, "stream_complete", faithful_repeat_stream)
 
-    budget = translator._CallBudget(50)
+    budget = None
     output, fallback_count = await translator._translate_group(
         lines, _RU, _PROMPT, depth=0, budget=budget,
     )
@@ -625,7 +633,7 @@ async def test_on_delta_propagates_through_bisection(
         delta_calls += 1
 
     lines = _lines(4)
-    budget = translator._CallBudget(50)
+    budget = None
     await translator._translate_group(
         lines, _RU, _PROMPT, depth=0, budget=budget, on_delta=on_delta,
     )
@@ -656,7 +664,7 @@ async def test_call_budget_exhaustion_falls_back_without_fanning_out(
     monkeypatch.setattr(llm_client, "stream_complete", always_mismatch)
 
     lines = _lines(16)
-    budget = translator._CallBudget(5)
+    budget = translator._GroupBudget.for_group(lines)
     output, fallback_count = await translator._translate_group(
         lines, _RU, _PROMPT, depth=0, budget=budget,
     )
@@ -664,8 +672,10 @@ async def test_call_budget_exhaustion_falls_back_without_fanning_out(
     # Nothing is lost — every source line is present somewhere in the output.
     assert fallback_count == 16
     assert output == lines
-    # The budget was never exceeded.
-    assert call_count <= 5
+    # The work budget was never exceeded and every call was counted.
+    assert budget.used <= budget.limit
+    assert call_count == budget.calls
+    assert budget.exhausted
 
 
 @pytest.mark.asyncio
@@ -681,7 +691,7 @@ async def test_bisection_depth_limit_falls_back_whole_group(
     monkeypatch.setattr(llm_client, "stream_complete", always_mismatch)
 
     lines = _lines(4)
-    budget = translator._CallBudget(1000)
+    budget = None
     output, fallback_count = await translator._translate_group(
         lines, _RU, _PROMPT, depth=translator._MAX_BISECT_DEPTH, budget=budget,
     )

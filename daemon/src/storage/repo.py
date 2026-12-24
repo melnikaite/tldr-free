@@ -700,8 +700,9 @@ def get_translation(job_id: str, language_code: str) -> dict[str, Any] | None:
     """Return a single cached translation row (or ``None`` if absent).
 
     Returns the full text in ``"text"`` — used by ``GET /transcript`` to
-    serve the body. Callers should check ``status == "done"`` before
-    relying on the text (in-flight rows are present too with text=None).
+    serve the body. Callers must check ``status in ("done", "partial")``
+    before relying on the text — queued/running/failed rows may carry a
+    checkpointed in-progress text kept for retries.
     """
     from src.storage.db import TranscriptTranslation
 
@@ -829,9 +830,11 @@ def list_jobs(
     every language present for a job without enumerating languages anywhere
     in code — a job with 5 cached translations costs the same one EXISTS
     check as a job with none. It does not filter by translation ``status``:
-    if text is stored (``done`` or ``partial`` rows both carry it), it is
-    searchable. ``%``/``_`` in ``q`` are escaped (see ``_escape_like``) so
-    they match literally instead of acting as wildcards.
+    if text is stored, it is searchable. That includes the text a
+    queued/running/failed row keeps so a retry can continue — hiding it
+    would drop the job from search results for the duration of a retry.
+    ``%``/``_`` in ``q`` are escaped (see ``_escape_like``) so they match
+    literally instead of acting as wildcards.
 
     Case-insensitivity goes through ``py_lower`` (``storage/db.py``'s
     ``_install_functions``, a ``str.lower()`` registered on every SQLite

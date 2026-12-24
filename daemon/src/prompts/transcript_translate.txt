@@ -19,7 +19,12 @@ all of them:
 5. Do not add new lines that weren't in the input. Do not split one
    input line into two output lines.
 
-6. No preamble, no closing remark, no language notes. Only the
+6. A `…` at the end or start of a line means the sentence continues on
+   the next line. Translate each fragment on its own line, under its own
+   marker, even if it reads as unfinished. Never pull words over from
+   the next line and never skip a marker.
+
+7. No preamble, no closing remark, no language notes. Only the
    translated transcript.
 
 Input transcript:

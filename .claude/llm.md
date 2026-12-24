@@ -837,24 +837,56 @@ honest `partial` status, never a silently dropped chunk.
    `[05:28] Ja.` Whisper segments) is just as repetitive, and the
    translator must not assume `timecodes.collapse_repeated_segments` has
    already cleaned the input.
-3. **Bisection with a bounded budget, leaf fallback.** A group that fails
-   verification is split in half and each half retried independently, up
-   to `_MAX_BISECT_DEPTH` (8); a single line that still fails gets one
-   more retry before it's kept verbatim from the source. Depth has to be
-   deep enough to actually REACH single-line granularity on a real group
-   or that retry path is dead code: `pack_lines` produces much bigger
-   groups than the old sentence-shredding chunker did (measured live: a
-   656-line transcript packed into 4 groups of 145-177 lines, not 6
-   ragged ones), so a shallower cap bottoms out well above 1 line — depth
-   4 measured stopping at ~11 lines on a 170-line group, turning one bad
-   line into an 11-line fallback block. A per-job `_CallBudget`
-   (`max(_CALL_BUDGET_FLOOR, groups + 2 × (2×_MAX_BISECT_DEPTH + 1))`
-   calls — the derivation assumes two fully-isolated bad regions each
-   reaching max depth, plus one call per group) caps how far a
-   pathological model can make this fan out — budget or depth exhausted
-   falls the whole remaining (sub-)group back to source text. Raising
-   the depth constant means re-deriving the budget one, not just the
-   depth.
+3. **Salvage, then bisection, with a per-group work budget; leaf
+   fallback.** The common failure is NOT garbage: measured on a real
+   117-line job (5 groups of 21-27 lines), a typical call returned ~23 of
+   27 lines because where a source line ends mid-sentence the model
+   merges the NEXT line's text into it and skips that marker. Nothing is
+   lost, so throwing the whole group away was the bug. Now
+   (`_check_translation`, wrapped by `_align_translation` for callers that
+   only need pass/fail, e.g. `runtime_check`): when the only problem is
+   missing markers, the matched lines are kept and only the broken
+   regions are redone (`_broken_regions`) — a run of missing lines plus
+   the matched line right before it (it swallowed the missing text), grown
+   over adjacent lines whose translated/source length ratio is outside
+   [0.5, 1.7] × the group's median (sources < 40 chars ignored; real
+   example 1.81, 0.2, MISSING, 0.79 with median 0.85 → lines 0-2 redone).
+   Each region recurses separately at depth+1. No salvage (→ bisect in
+   halves) for a repetition loop, empty output, whole-group echo, kept
+   lines that all echo the source, or a region covering the whole span.
+   A single line that still fails gets one retry, then is kept verbatim
+   from the source. `_MAX_BISECT_DEPTH` (8) must stay deep enough to
+   reach single-line granularity on large groups (at depth 4 a 170-line
+   group bottomed out at ~11-line fallback blocks).
+   The budget is **per top-level group, in work units** (`_GroupBudget`):
+   a call costs its source tokens + `_CALL_OVERHEAD_TOKENS` (300); a group
+   may spend `_GROUP_BUDGET_FACTOR` (5) × the cost of its own first call,
+   and its first call is always allowed. The old per-job call budget let
+   one hard group burn every call and leave the last 45 lines of that
+   117-line job copied untried. Budget or depth exhausted → the remaining
+   sub-span falls back to source. Every rejected call logs one WARNING
+   (job, language, depth, line count, reason, next step: salvage / bisect
+   / retry / fallback), budget exhaustion logs a WARNING, and the run ends
+   with one INFO summary (calls, translated, kept, left, seconds) — never
+   any transcript or translation text.
+   **Mid-sentence breaks are marked** (`_annotate_breaks`): before
+   sending, a marked line whose text doesn't end a sentence (`. ! ? …`
+   and CJK/Arabic/Devanagari equivalents, after closing quotes/brackets;
+   comma/colon/none = break) gets a trailing " …" and the next line in
+   the same call a leading "… " (pairs with rule 6 of the prompt).
+   Measured: merged lines 4/12 → 0, missing markers 3/40 → 0. Only the
+   ellipses WE added (by marker value) are stripped from the output again
+   (`_strip_breaks`, incl. glued/inside-quote/on a continuation line)
+   before verification, so echo/ratio checks and stored text never see
+   them; `max_tokens`/budget cost use the original text.
+   **Runaway line**: a model stuck on ONE line ("что, что, что, …" until
+   max_tokens) never emits a newline, so the line-repeat guard can't
+   fire. The stream is cut once the unfinished line exceeds
+   max(400, 4 × longest source line) chars; after the call a matched line
+   longer than max(200, 4 × its source text) counts as missing
+   ("runaway" in the log reason) and is redone via salvage — without its
+   predecessor, which swallowed nothing (unless its own ratio is off).
+   Markerless input: an aborted call fails as "runaway line".
 4. **`max_tokens` is dynamic, not fixed.** Russian output measured ~1.5×
    the source token count on the same transcript (11573 RU vs 7691 DE) —
    a fixed 4000 was thin against a 2000-token chunk plus repair overhead.
@@ -865,6 +897,16 @@ honest `partial` status, never a silently dropped chunk.
    ("N of M lines could not be translated…"). The sidepanel treats
    `partial` like `done` for selection/export — it has real text — but
    flags it visually and offers it to "Retry all" alongside `failed`.
+   **Retry continues, it doesn't start over**: `text` is kept on
+   retry/reset (and on a failed run), and `_run` reuses it when every
+   source line has a marker and the stored text has the same markers in
+   the same order — only lines still identical to the source (marker-only
+   lines ignored) are translated, in contiguous runs each packed with
+   `pack_lines`; anything else → full translation. Progress starts at the
+   already-translated share. Because of this, `text` may be present on
+   `queued`/`running`/`failed` rows — readers that SHOW it (GET
+   transcript, export) gate on `status in ("done", "partial")`. Search
+   deliberately doesn't (see contract.md): it only finds the job.
 6. **Markerless sources** (the `raw_text` fallback for PDF/HTML/legacy
    jobs — no `[MM:SS]` to verify against): when fewer than 90% of a
    group's lines carry a marker, `_align_translation` drops to an
@@ -907,7 +949,7 @@ honest `partial` status, never a silently dropped chunk.
    single-line granularity, have those lines accepted — matching a lone
    line is indistinguishable from the legitimate case. This only bites
    when bisection depth/budget is enough to actually reach size-1 on the
-   affected span; if it isn't (depth or the per-job call budget runs out
+   affected span; if it isn't (depth or the per-group work budget runs out
    first), the whole remaining unresolved span still falls back honestly.
    A mid-batch echo embedded inside an otherwise-successfully-verified
    larger call (some lines echo, most translate, and the call as a whole
@@ -919,10 +961,10 @@ honest `partial` status, never a silently dropped chunk.
 9. **Restart-safe**: rows left in `running` at daemon startup get
    re-enqueued by `re_enqueue_running_on_startup` (called from
    `main.lifespan`) — the source text is in the DB and the language code
-   is on the row, nothing external is needed. Restart-continued
-   translations start from group 0 (no partial-group checkpointing); the
-   user "loses" any progress percent shown before the restart but the
-   result is correct.
+   is on the row, nothing external is needed. For marked sources `_run`
+   checkpoints `text` after every finished group, so a restarted (or
+   failed-then-retried) translation continues from there via the same
+   reuse rule as point 5; at most the in-flight group is redone.
 
 `en→en` (or whatever the source is) short-circuits — no LLM run, the
 endpoint returns `is_source=true` and the sidepanel switches to display

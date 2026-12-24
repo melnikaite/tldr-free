@@ -112,8 +112,12 @@ Restart behaviour is **continue, don't fail**: `re_enqueue_running_on_startup`
 (called from `main.lifespan`) picks up any row stuck in `running` /
 `queued` and respawns the worker. Unlike MEDIA / PDF jobs, translations
 are fully recoverable — `raw_text` is in the DB and the target language
-is on the row, nothing external is needed. Cost: restart-continued
-translations start from chunk 0 (no partial-chunk checkpointing).
+is on the row, nothing external is needed. The worker checkpoints the
+row's `text` after each finished group and keeps it across Retry and
+failures, so a restarted or retried translation continues: only lines
+still identical to the source are redone (see llm.md "Transcript
+translation", points 5 and 9). Anything that shows `text` must
+gate on `status in ("done", "partial")`.
 
 Dedup: a second POST for an in-flight `(job_id, lang)` is a no-op —
 the existing row's status is returned. UI binds Enter on the language

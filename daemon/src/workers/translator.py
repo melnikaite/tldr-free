@@ -31,6 +31,12 @@ Design constraints (from the project plan):
   checked line-for-line against the input by ``_align_translation``: a
   mismatch bisects the group and retries the halves, down to a single
   line, before giving up and keeping that line in the source language.
+  When only some markers are missing, the good lines are kept and only
+  the broken regions are redone (salvage). Each group has its own work
+  budget, so one hard group can't starve the rest.
+- **Retry continues**: ``text`` survives a retry/restart/failure, and a
+  rerun translates only the lines still identical to the source when the
+  stored text lines up with it marker-for-marker.
   Losing input is structurally impossible — the worst case is a
   ``status="partial"`` row with some lines left untranslated, never a
   chunk silently dropped.
@@ -52,8 +58,10 @@ import asyncio
 import json
 import logging
 import re
+import statistics
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -93,39 +101,68 @@ _TRANSCRIPT_CHUNK_TOKENS = 2000
 # INPUT of a given call already contains.
 _MAX_REPEATED_LINES = 6
 
-# How many times a mismatching group may be bisected before we give up and
-# fall back the whole (sub-)group to source text. Bounds recursion depth.
+# How many times a mismatching group may be split (bisected, or salvaged
+# into smaller broken regions) before we give up and fall back the
+# remaining (sub-)group to source text. Bounds recursion depth.
 #
 # Must be deep enough to actually REACH single-line granularity on a real
 # group, or the single-line retry path (where the code is designed to
-# bottom out) is dead code. ``pack_lines`` produces much bigger groups
-# than the old sentence-shredding chunker did — measured live on a
-# 656-line transcript: 4 groups of 145-177 lines, not 6 ragged ones — so
-# depth must track that. At depth 4, a ~170-line group only narrows to
-# ~11 lines before hitting the cap (170 → 85 → 42 → 21 → 11), which is
-# exactly what was measured: an 11-line contiguous fallback block where a
-# single mistranslated line should have cost 1 line, not 11. At depth 8 a
-# ~200-line group bottoms out at ~1 line. If you raise this further,
-# re-derive ``_CALL_BUDGET_FLOOR``/``_CALL_BUDGET_PER_BAD_REGION`` below —
-# they assume this value.
+# bottom out) is dead code. ``pack_lines`` can produce big groups — measured
+# live on a 656-line transcript: 4 groups of 145-177 lines — and at depth 4
+# a ~170-line group only narrowed to ~11 lines (170 → 85 → 42 → 21 → 11),
+# i.e. an 11-line fallback block where one bad line should have cost 1.
+# At depth 8 a ~200-line group bottoms out at ~1 line.
 _MAX_BISECT_DEPTH = 8
 
-# Per-job ceiling on LLM calls across the whole translation (initial
-# attempts + every bisection + single-line retries). Bounds a pathological
-# model that mismatches on every single call from fanning out unboundedly.
-#
-# Derived, not guessed: must comfortably absorb TWO fully-isolated bad
-# regions (real transcripts rarely have more than a couple of distinct
-# trouble spots) reaching max depth, plus one initial call per group.
-# Isolating one contiguous bad region via bisection costs
-# ``2 * _MAX_BISECT_DEPTH + 1`` calls — the root call, plus at each of
-# `_MAX_BISECT_DEPTH` further splits along the bad half, one call for the
-# half that clears immediately and one continuing into the still-bad
-# half. Measured on the live 656-line/4-group job this fires on: 14 calls
-# actually made against a budget of 24 — comfortable headroom, not a wall
-# the run bumps into.
-_CALL_BUDGET_FLOOR = 24
-_CALL_BUDGET_PER_BAD_REGION = 2 * _MAX_BISECT_DEPTH + 1
+# Per-GROUP work budget (see ``_GroupBudget``). Measured in work, not
+# calls: redoing one salvaged line is far cheaper than redoing 27, so a
+# call costs the source tokens of its lines plus a fixed prompt overhead
+# (the instructions around the transcript). Each top-level group may spend
+# ``_GROUP_BUDGET_FACTOR`` × the cost of its own first call — so one hard
+# group can never starve the groups after it (the old per-JOB call budget
+# did exactly that: a 117-line job burned all its calls bisecting the
+# first groups and copied the last 45 lines verbatim untried), and total
+# work for a model that fails every call stays bounded at
+# ``_GROUP_BUDGET_FACTOR`` × the work of one clean pass.
+_CALL_OVERHEAD_TOKENS = 300
+_GROUP_BUDGET_FACTOR = 5
+
+# Salvage heuristics (see ``_broken_regions``). A model that merges the
+# next line's text into the current one skips a marker; the line before
+# the missing one is always redone (it swallowed the missing text). Lines
+# directly next to a broken region are also redone when their
+# translated/source length ratio is way off the group's typical ratio —
+# a too-long line probably swallowed text, a too-short one lost it. Real
+# example around one break: ratios 1.81, 0.2, MISSING, 0.79 with a median
+# of 0.85 — all three lines before the gap were wrong. Short lines
+# (numbers, "OK", names) have meaningless ratios, so they're ignored.
+_SALVAGE_RATIO_LOW = 0.5
+_SALVAGE_RATIO_HIGH = 1.7
+_SALVAGE_MIN_SOURCE_CHARS = 40
+
+# Runaway single line: a model stuck repeating a word on ONE line never
+# emits a newline, so the per-line loop guard can't fire (measured live:
+# "Was, was der, was" → "что, что, что, ..." until 3000 max_tokens, ~90 s
+# wasted). The stream is cut once the unfinished output line exceeds
+# max(_RUNAWAY_STREAM_MIN_CHARS, _RUNAWAY_FACTOR × longest source line);
+# after the call, a matched line longer than
+# max(_RUNAWAY_CHECK_MIN_CHARS, _RUNAWAY_FACTOR × its own source text)
+# is treated like a missing one and redone via salvage.
+_RUNAWAY_FACTOR = 4
+_RUNAWAY_STREAM_MIN_CHARS = 400
+_RUNAWAY_CHECK_MIN_CHARS = 200
+
+# Mid-sentence line breaks are marked with "…" before sending (see
+# ``_annotate_breaks``): a line whose text doesn't end a sentence gets a
+# trailing " …", and the next line in the same call a leading "… ". This
+# stops the model from merging the next line's text into the current one
+# (measured: 4 merged lines of 12 → 0; 3 missing of 40 → 0). The added
+# ellipses are stripped from the output again before verification.
+_SENTENCE_END_CHARS = frozenset(".!?…。！？｡؟۔।॥")
+_CLOSING_CHARS = "\"'»”’)]}」』）】〉》"
+_ELLIPSIS = "…"
+_TRAILING_ELLIPSIS_RE = re.compile(r"\s*(?:…|\.\.\.)(?=[\"'»”’)\]}」』）】〉》]*\s*$)")
+_LEADING_ELLIPSIS_RE = re.compile(r"^(\s*)(?:…|\.\.\.)\s*")
 
 # A group is "markerless" (raw_text fallback source: PDF/HTML, legacy jobs)
 # when fewer than this fraction of its input lines carry a leading
@@ -161,7 +198,9 @@ async def enqueue_translation(job_id: str, lang_input: str) -> dict[str, Any]:
         treated like ``done`` here: it already has usable text, so
         selecting the language again must not silently restart the work.
       - If a row exists with status ``failed`` — clear the error, reset
-        status to ``queued``, spawn the task. Manual retry path.
+        status to ``queued``, spawn the task. Manual retry path; any
+        stored ``text`` is kept so the worker can continue from it (see
+        ``_run``).
       - No row → insert ``queued``, spawn the task.
 
     Works even when the source transcript isn't ready yet (job still in
@@ -195,11 +234,11 @@ async def enqueue_translation(job_id: str, lang_input: str) -> dict[str, Any]:
         if existing is not None:
             if existing.status in ("queued", "running", "done", "partial"):
                 return _row_summary(existing)
-            # failed — reset and re-spawn
+            # failed — reset and re-spawn. ``text`` is kept: the worker
+            # continues from it when it still lines up with the source.
             existing.status = "queued"
             existing.progress_percent = 0
             existing.error = None
-            existing.text = None
             existing.updated_at = utcnow()
             session.add(existing)
         else:
@@ -223,7 +262,9 @@ async def enqueue_translation(job_id: str, lang_input: str) -> dict[str, Any]:
 
 def _reset_failed_rows(job_id: str) -> list[dict[str, Any]]:
     """DB-only: flip every ``failed``/``partial`` translation row for
-    ``job_id`` back to ``queued`` (clearing error / text / progress).
+    ``job_id`` back to ``queued`` (clearing error / progress). ``text`` is
+    KEPT: ``_run`` continues from it, translating only the lines still
+    identical to the source.
     Returns the row summaries so the async caller can spawn workers for
     each.
 
@@ -244,7 +285,6 @@ def _reset_failed_rows(job_id: str) -> list[dict[str, Any]]:
             row.status = "queued"
             row.progress_percent = 0
             row.error = None
-            row.text = None
             row.updated_at = utcnow()
             session.add(row)
             out.append(_row_summary(row))
@@ -291,8 +331,9 @@ def re_enqueue_running_on_startup() -> int:
     """Pick up translation rows still in ``running`` after a daemon restart.
 
     Called from ``main.lifespan`` so spinners the user saw before the
-    restart actually finish. Resets ``progress_percent`` to 0 (we don't
-    checkpoint partial group output, so the worker starts from scratch).
+    restart actually finish. Resets ``progress_percent`` to 0; the worker
+    continues from the text checkpointed after each finished group (or
+    kept from a previous attempt), so only unfinished lines are redone.
 
     Returns the count of rows re-enqueued.
     """
@@ -337,29 +378,45 @@ def re_enqueue_running_on_startup() -> int:
 
 
 # ---------------------------------------------------------------------------
-# Internals — call budget
+# Internals — per-group work budget
 # ---------------------------------------------------------------------------
 
 
-class _CallBudget:
-    """Per-job ceiling on LLM calls, shared across a whole ``_run``.
+def _call_cost(lines: list[str]) -> int:
+    """Work units one LLM call on ``lines`` costs: source tokens plus a
+    fixed prompt overhead (see ``_CALL_OVERHEAD_TOKENS``)."""
+    return count_tokens("\n".join(lines)) + _CALL_OVERHEAD_TOKENS
 
-    A pathological model that mismatches on every attempt must not be
-    able to fan out bisection unboundedly — once the budget is spent,
-    every further ``_translate_group`` call falls back to source text
-    immediately instead of making another call.
+
+class _GroupBudget:
+    """Work ceiling for ONE top-level group and every retry, salvage and
+    bisection call made on its behalf.
+
+    The first call is always allowed. Once the budget is spent, every
+    further ``_translate_group`` call falls back to source text
+    immediately instead of making another call. ``calls`` counts the calls
+    actually made (for the end-of-job summary log); ``job_id`` is only
+    used for log lines.
     """
 
-    __slots__ = ("limit", "used")
+    __slots__ = ("calls", "exhausted", "job_id", "limit", "used")
 
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, *, job_id: str = "") -> None:
         self.limit = limit
         self.used = 0
+        self.calls = 0
+        self.exhausted = False
+        self.job_id = job_id
 
-    def try_consume(self) -> bool:
-        if self.used >= self.limit:
+    @classmethod
+    def for_group(cls, lines: list[str], *, job_id: str = "") -> _GroupBudget:
+        return cls(_GROUP_BUDGET_FACTOR * _call_cost(lines), job_id=job_id)
+
+    def try_consume(self, cost: int) -> bool:
+        if self.calls > 0 and self.used + cost > self.limit:
             return False
-        self.used += 1
+        self.used += cost
+        self.calls += 1
         return True
 
 
@@ -499,6 +556,227 @@ def _group_is_echo(
     )
 
 
+@dataclass
+class _Check:
+    """Outcome of verifying one call's output against its input.
+
+    ``aligned`` is the rebuilt output on success, ``None`` on failure.
+    On failure ``reason`` says why (for logs). ``kept``/``regions`` are set
+    only when the failure is salvageable (some markers missing, the rest
+    look fine): ``kept[i]`` is the rebuilt line for input ``i`` (``None``
+    where missing) and ``regions`` are half-open ``(start, end)`` spans
+    that must be redone — everything outside them is good as-is.
+    """
+
+    aligned: list[str] | None
+    reason: str = ""
+    kept: list[str | None] | None = None
+    regions: list[tuple[int, int]] | None = None
+
+
+def _match_markers(
+    parsed_in: list[tuple[str, str]], output_lines: list[str],
+) -> list[str | None]:
+    """Per input line, the matched output text (after the marker, with any
+    following unmarked output lines absorbed), or ``None`` if its marker
+    can't be found.
+
+    Forward-only cursor: each input marker matches the first not-yet-
+    consumed output line carrying the same marker BY VALUE, so duplicate
+    markers align in encounter order. A missing marker does NOT advance
+    the cursor — the next input line searches from the same place.
+    """
+    parsed_out = [_extract_marker(line) for line in output_lines]
+    n_out = len(output_lines)
+    cursor = 0
+    matched: list[str | None] = []
+    for marker, _input_rest in parsed_in:
+        marker_secs = _marker_seconds(marker)
+        match_idx = None
+        matched_rest = ""
+        for j in range(cursor, n_out):
+            out_parsed = parsed_out[j]
+            if out_parsed is not None and _marker_seconds(out_parsed[0]) == marker_secs:
+                match_idx = j
+                matched_rest = out_parsed[1]
+                break
+        if match_idx is None:
+            matched.append(None)
+            continue
+
+        text = matched_rest
+        k = match_idx + 1
+        absorbed: list[str] = []
+        while k < n_out and parsed_out[k] is None:
+            stripped = output_lines[k].strip()
+            if stripped:
+                absorbed.append(stripped)
+            k += 1
+        if absorbed:
+            text = text.rstrip() + " " + " ".join(absorbed)
+        matched.append(text)
+        cursor = k
+    return matched
+
+
+def _broken_regions(
+    source_rests: list[str],
+    matched: list[str | None],
+    runaway: frozenset[int] = frozenset(),
+) -> list[tuple[int, int]]:
+    """Half-open spans of input lines to redo after a partial match.
+
+    A region is a run of missing lines plus the matched line right before
+    it (that line swallowed the missing text — keeping it would duplicate
+    content), then grown over directly adjacent matched lines, in both
+    directions, while their length ratio looks wrong (see the
+    ``_SALVAGE_*`` constants). Overlapping/touching regions merge.
+
+    ``runaway`` lines (see ``_is_runaway``) are passed as missing in
+    ``matched`` but swallowed nothing from their predecessor, so the line
+    before them is only redone if its own ratio looks wrong.
+    """
+    n = len(matched)
+    ratios: dict[int, float] = {}
+    for i, (src, out) in enumerate(zip(source_rests, matched, strict=True)):
+        src_len = len(src.strip())
+        if out is not None and src_len >= _SALVAGE_MIN_SOURCE_CHARS:
+            ratios[i] = len(out.strip()) / src_len
+    median = statistics.median(ratios.values()) if ratios else 0.0
+
+    def suspicious(i: int) -> bool:
+        if median <= 0 or i not in ratios:
+            return False
+        r = ratios[i]
+        return not (_SALVAGE_RATIO_LOW * median <= r <= _SALVAGE_RATIO_HIGH * median)
+
+    redo = [False] * n
+    for i in range(n):
+        if matched[i] is None:
+            redo[i] = True
+            if i > 0 and i not in runaway:
+                redo[i - 1] = True
+
+    def runs() -> list[tuple[int, int]]:
+        out: list[tuple[int, int]] = []
+        i = 0
+        while i < n:
+            if redo[i]:
+                j = i
+                while j < n and redo[j]:
+                    j += 1
+                out.append((i, j))
+                i = j
+            else:
+                i += 1
+        return out
+
+    for s, e in runs():
+        while s > 0 and not redo[s - 1] and suspicious(s - 1):
+            s -= 1
+            redo[s] = True
+        while e < n and not redo[e] and suspicious(e):
+            redo[e] = True
+            e += 1
+    return runs()
+
+
+def _is_runaway(source_rest: str, translated: str) -> bool:
+    """A translated line far longer than its source — a model stuck
+    repeating a word on ONE line (measured live: a German stutter turned
+    into "что, что, что, ..." until max_tokens). See
+    ``_RUNAWAY_CHECK_*``."""
+    limit = max(_RUNAWAY_CHECK_MIN_CHARS, _RUNAWAY_FACTOR * len(source_rest.strip()))
+    return len(translated.strip()) > limit
+
+
+def _check_translation(
+    input_lines: list[str],
+    output_lines: list[str],
+    *,
+    source_lang: str | None = None,
+    target_lang: str = "",
+) -> _Check:
+    """Full verification behind ``_align_translation``, plus a salvage
+    plan when the only problem is missing (or runaway) lines. See
+    ``_align_translation`` for the pass/fail rules. An output from an
+    aborted stream (``_StreamOutput.runaway``) on markerless input fails
+    as a "runaway line"; on marked input the overlong line itself is
+    caught per line."""
+    if _has_degenerate_run(output_lines, _degenerate_run_threshold(input_lines)):
+        return _Check(None, "repetition loop")
+
+    if not input_lines:
+        return _Check([])
+
+    parsed_in = [_extract_marker(line) for line in input_lines]
+    marker_count = sum(1 for p in parsed_in if p is not None)
+    if marker_count / len(input_lines) < _MARKERLESS_MARKER_FRACTION:
+        joined = "\n".join(output_lines).strip()
+        if not joined:
+            return _Check(None, "empty output")
+        if getattr(output_lines, "runaway", False):
+            return _Check(None, "runaway line")
+        if _group_is_echo(
+            input_lines, output_lines, source_lang=source_lang, target_lang=target_lang,
+        ):
+            return _Check(None, "echo of the source")
+        return _Check(list(output_lines))
+
+    if marker_count != len(input_lines):
+        # Predominantly marked, but at least one line in THIS particular
+        # window has no marker of its own — verification would silently
+        # skip it. Shouldn't happen given how marked transcripts are
+        # built, but fail closed rather than guess.
+        return _Check(None, "unmarked input line")
+
+    if not "\n".join(output_lines).strip():
+        return _Check(None, "empty output")
+
+    parsed = [p for p in parsed_in if p is not None]
+    source_rests = [rest for _m, rest in parsed]
+    matched = _match_markers(parsed, output_lines)
+    runaway = frozenset(
+        i for i, m in enumerate(matched)
+        if m is not None and _is_runaway(source_rests[i], m)
+    )
+    for i in runaway:
+        matched[i] = None
+    missing = [i for i, m in enumerate(matched) if m is None and i not in runaway]
+
+    if not missing and not runaway:
+        texts = [m or "" for m in matched]
+        if _group_is_echo(
+            source_rests, texts, source_lang=source_lang, target_lang=target_lang,
+        ):
+            return _Check(None, "echo of the source")
+        return _Check([f"{marker}{t}" for (marker, _r), t in zip(parsed, texts, strict=True)])
+
+    def _markers(idx: list[int]) -> str:
+        shown = ", ".join(parsed[i][0] for i in idx[:10])
+        return shown + (", ..." if len(idx) > 10 else "")
+
+    parts = []
+    if missing:
+        parts.append(f"missing {len(missing)} of {len(input_lines)} markers ({_markers(missing)})")
+    if runaway:
+        ridx = sorted(runaway)
+        parts.append(f"runaway {len(ridx)} of {len(input_lines)} lines ({_markers(ridx)})")
+    reason = "; ".join(parts)
+    kept_idx = [i for i, m in enumerate(matched) if m is not None]
+    if _group_is_echo(
+        [source_rests[i] for i in kept_idx],
+        [matched[i] or "" for i in kept_idx],
+        source_lang=source_lang, target_lang=target_lang,
+    ):
+        return _Check(None, reason + "; matched lines echo the source")
+    kept: list[str | None] = [
+        f"{marker}{m}" if m is not None else None
+        for (marker, _r), m in zip(parsed, matched, strict=True)
+    ]
+    return _Check(None, reason, kept, _broken_regions(source_rests, matched, runaway))
+
+
 def _align_translation(
     input_lines: list[str],
     output_lines: list[str],
@@ -511,7 +789,8 @@ def _align_translation(
     Returns ``None`` on any of:
     - a degenerate repeated run in the output,
     - (marker-bearing input) an input marker that can't be found, forward
-      of the cursor, anywhere in the output,
+      of the cursor, anywhere in the output, or a matched line that is a
+      runaway (far longer than its source, see ``_is_runaway``),
     - (markerless input) an empty output,
     - the group as a whole is an ECHO of the source — see
       ``_group_is_echo``. This is structurally indistinguishable from a
@@ -519,6 +798,9 @@ def _align_translation(
       translation never actually happened; it is treated exactly like any
       other verification failure, i.e. it goes down the same
       retry/bisection/fallback path, never a new status.
+
+    ``_check_translation`` holds the logic; this wrapper only exposes
+    the pass/fail result (``runtime_check`` uses it as-is).
 
     On success for marker-bearing input, returns EXACTLY
     ``len(input_lines)`` lines, each rebuilt as the INPUT's own marker
@@ -545,74 +827,9 @@ def _align_translation(
     ``transcript_language`` explicitly rather than defaulting and letting
     the check silently skip that exception.
     """
-    if _has_degenerate_run(output_lines, _degenerate_run_threshold(input_lines)):
-        return None
-
-    if not input_lines:
-        return []
-
-    parsed_in = [_extract_marker(line) for line in input_lines]
-    marker_count = sum(1 for p in parsed_in if p is not None)
-    if marker_count / len(input_lines) < _MARKERLESS_MARKER_FRACTION:
-        joined = "\n".join(output_lines).strip()
-        if not joined:
-            return None
-        if _group_is_echo(
-            input_lines, output_lines, source_lang=source_lang, target_lang=target_lang,
-        ):
-            return None
-        return list(output_lines)
-
-    if marker_count != len(input_lines):
-        # Predominantly marked, but at least one line in THIS particular
-        # window has no marker of its own — verification would silently
-        # skip it. Shouldn't happen given how marked transcripts are
-        # built, but fail closed rather than guess.
-        return None
-
-    parsed_out = [_extract_marker(line) for line in output_lines]
-    n_out = len(output_lines)
-    cursor = 0
-    result: list[str] = []
-    source_rests: list[str] = []
-    translated_rests: list[str] = []
-    for parsed in parsed_in:
-        assert parsed is not None
-        marker, input_rest = parsed
-        marker_secs = _marker_seconds(marker)
-        match_idx = None
-        matched_rest = ""
-        for j in range(cursor, n_out):
-            out_parsed = parsed_out[j]
-            if out_parsed is not None and _marker_seconds(out_parsed[0]) == marker_secs:
-                match_idx = j
-                matched_rest = out_parsed[1]
-                break
-        if match_idx is None:
-            return None
-
-        text = matched_rest
-        k = match_idx + 1
-        absorbed: list[str] = []
-        while k < n_out and parsed_out[k] is None:
-            stripped = output_lines[k].strip()
-            if stripped:
-                absorbed.append(stripped)
-            k += 1
-        if absorbed:
-            text = text.rstrip() + " " + " ".join(absorbed)
-
-        result.append(f"{marker}{text}")
-        source_rests.append(input_rest)
-        translated_rests.append(text)
-        cursor = k
-
-    if _group_is_echo(
-        source_rests, translated_rests, source_lang=source_lang, target_lang=target_lang,
-    ):
-        return None
-
-    return result
+    return _check_translation(
+        input_lines, output_lines, source_lang=source_lang, target_lang=target_lang,
+    ).aligned
 
 
 # ---------------------------------------------------------------------------
@@ -632,34 +849,132 @@ def _max_tokens_for(text: str) -> int:
     return max(512, min(8000, int(count_tokens(text) * 2.5)))
 
 
+class _StreamOutput(list[str]):
+    """Raw output lines of one call; ``runaway`` is True when the stream
+    was cut because a single line ran away (see ``_RUNAWAY_*``)."""
+
+    runaway: bool = False
+
+
+def _ends_sentence(text: str) -> bool:
+    stripped = text.rstrip().rstrip(_CLOSING_CHARS).rstrip()
+    if stripped.endswith("..."):
+        return True
+    return bool(stripped) and stripped[-1] in _SENTENCE_END_CHARS
+
+
+def _annotate_breaks(lines: list[str]) -> tuple[list[str], dict[int, tuple[bool, bool]]]:
+    """Mark mid-sentence breaks for the model (see ``_SENTENCE_END_CHARS``).
+
+    Returns the annotated lines and, per marker VALUE (seconds), which
+    ellipses were ADDED: ``(leading, trailing)``. Only added ones are
+    stripped from the output later (``_strip_breaks``); an ellipsis the
+    source already had stays.
+    """
+    out: list[str] = []
+    added: dict[int, tuple[bool, bool]] = {}
+    prev_open = False
+    for line in lines:
+        parsed = _extract_marker(line)
+        if parsed is None:
+            out.append(line)
+            prev_open = False
+            continue
+        marker, rest = parsed
+        body = rest.strip()
+        if not body:
+            out.append(line)
+            prev_open = False
+            continue
+        lead = prev_open and _LEADING_ELLIPSIS_RE.match(body) is None
+        trail = not _ends_sentence(body)
+        text = body
+        if lead:
+            text = f"{_ELLIPSIS} {text}"
+        if trail:
+            text = f"{text} {_ELLIPSIS}"
+        out.append(f"{marker} {text}")
+        secs = _marker_seconds(marker)
+        old = added.get(secs, (False, False))
+        added[secs] = (old[0] or lead, old[1] or trail)
+        prev_open = trail
+    return out, added
+
+
+def _strip_breaks(output_lines: list[str], added: dict[int, tuple[bool, bool]]) -> list[str]:
+    """Remove the ellipses ``_annotate_breaks`` added, matched by marker
+    value. A trailing one may sit on the last unmarked continuation line
+    of a marked block (those get absorbed into the marked line later)."""
+    out = list(output_lines)
+    i = 0
+    n = len(out)
+    while i < n:
+        parsed = _extract_marker(out[i])
+        if parsed is None:
+            i += 1
+            continue
+        marker, rest = parsed
+        lead, trail = added.get(_marker_seconds(marker), (False, False))
+        if lead:
+            rest = _LEADING_ELLIPSIS_RE.sub(r"\1", rest, count=1)
+        j = i + 1
+        while j < n and _extract_marker(out[j]) is None:
+            j += 1
+        last = i
+        for k in range(i + 1, j):
+            if out[k].strip():
+                last = k
+        if trail:
+            if last == i:
+                rest = _TRAILING_ELLIPSIS_RE.sub("", rest, count=1)
+            else:
+                out[last] = _TRAILING_ELLIPSIS_RE.sub("", out[last], count=1)
+                rest = _TRAILING_ELLIPSIS_RE.sub("", rest, count=1)
+        out[i] = f"{marker}{rest}"
+        i = j
+    return out
+
+
 async def _stream_group(
     lines: list[str],
     lang: Language,
     prompt_template: str,
     *,
     on_delta: Callable[[str], None] | None = None,
-) -> list[str]:
+) -> _StreamOutput:
     """Stream one LLM call translating ``lines`` (joined with ``\\n``).
 
-    Applies the streaming loop guard: once the consecutive identical
-    non-empty output line count goes beyond ``_degenerate_run_threshold(lines)``
-    — which floats up to match whatever repetition ``lines`` itself
-    already contains, see that function — stops reading the stream
-    immediately. This exists to stop burning tokens on a runaway model
-    early, not as the primary defence (``_align_translation``'s
-    degeneration check on the final text is that; this just
-    short-circuits the input side of it).
+    Marked lines are annotated with "…" at mid-sentence breaks first
+    (``_annotate_breaks``) and those ellipses are stripped from the output
+    again (``_strip_breaks``), so they never reach verification or stored
+    text. ``max_tokens`` is based on the original text.
 
-    Returns the raw output split on ``\\n`` — NOT yet verified; the caller
-    runs it through ``_align_translation``.
+    Two streaming guards stop burning tokens on a runaway model early
+    (the post-hoc checks in ``_check_translation`` are the real defence):
+    a run of identical lines beyond ``_degenerate_run_threshold(lines)``,
+    and a single unfinished line longer than
+    max(``_RUNAWAY_STREAM_MIN_CHARS``, ``_RUNAWAY_FACTOR`` × longest
+    source line) — the latter sets ``runaway`` on the result.
+
+    Returns the output split on ``\\n`` — NOT yet verified.
     """
     text = "\n".join(lines)
+    annotated, added = _annotate_breaks(lines)
     prompt = prompt_template.format(
         target_language_name=lang.english_name,
-        transcript=text,
+        transcript="\n".join(annotated),
     )
     max_tokens = _max_tokens_for(text)
     threshold = _degenerate_run_threshold(lines)
+    line_limit = max(
+        _RUNAWAY_STREAM_MIN_CHARS,
+        _RUNAWAY_FACTOR * max((len(line) for line in lines), default=0),
+    )
+
+    def _finish(runaway: bool = False) -> _StreamOutput:
+        result = _StreamOutput(_strip_breaks("".join(buf).split("\n"), added))
+        result.runaway = runaway
+        return result
 
     buf: list[str] = []
     pending_line = ""
@@ -687,8 +1002,36 @@ async def _stream_group(
             if repeat_run > threshold:
                 # Runaway repetition loop — stop reading now rather than
                 # burning the rest of max_tokens on filler.
-                return "".join(buf).split("\n")
-    return "".join(buf).split("\n")
+                return _finish()
+        if len(pending_line) > line_limit:
+            # One line running away without ever emitting a newline.
+            return _finish(runaway=True)
+    return _finish()
+
+
+def _log_rejection(
+    budget: _GroupBudget, lang: Language, depth: int, n_lines: int,
+    reason: str, next_step: str,
+) -> None:
+    """One WARNING per rejected call. Never logs transcript text."""
+    log.warning(
+        "translator: rejected job=%s lang=%s depth=%d lines=%d reason=%s next=%s",
+        budget.job_id, lang.code, depth, n_lines, reason, next_step,
+    )
+
+
+def _budget_out(
+    budget: _GroupBudget, lang: Language, depth: int, n_lines: int,
+) -> None:
+    if not budget.exhausted:
+        budget.exhausted = True
+        log.warning(
+            "translator: group budget exhausted job=%s lang=%s depth=%d "
+            "used=%d limit=%d calls=%d; remaining spans fall back to source "
+            "(first: %d lines)",
+            budget.job_id, lang.code, depth, budget.used, budget.limit,
+            budget.calls, n_lines,
+        )
 
 
 async def _translate_group(
@@ -697,66 +1040,105 @@ async def _translate_group(
     prompt_template: str,
     *,
     depth: int,
-    budget: _CallBudget,
+    budget: _GroupBudget | None = None,
     on_delta: Callable[[str], None] | None = None,
     source_lang: str | None = None,
 ) -> tuple[list[str], int]:
-    """Translate ``lines`` (a group from ``pack_lines``, or a bisected
-    slice of one), verifying alignment and repairing by narrowing the
-    window on mismatch.
+    """Translate ``lines`` (a group from ``pack_lines``, or a sub-span of
+    one), verifying alignment and repairing by narrowing the window on
+    mismatch.
 
     Returns ``(output_lines, fallback_count)`` — ``fallback_count`` is how
     many of ``lines`` ended up copied verbatim from the source because no
-    amount of retrying/bisecting produced an aligned translation for them.
+    amount of retrying produced an aligned translation for them. For
+    marker-bearing input the output is always exactly ``len(lines)`` lines,
+    in order.
 
     Order of attempts:
-    1. One LLM call on the whole group; aligned → done.
+    1. One LLM call on the whole span; aligned → done.
     2. Single line, still mismatched → retry once more; still mismatched
        → fall back that one line to source (counted).
-    3. Multi-line, still mismatched, depth/budget allow → bisect in half,
-       recurse into both halves independently.
-    4. Depth limit or call budget exhausted → fall back the WHOLE
-       (sub-)group to source, counted.
+    3. Only some markers missing and the rest look fine → SALVAGE: keep
+       the good lines, recurse (depth+1) into each broken region (see
+       ``_broken_regions``) separately.
+    4. Otherwise (repetition loop, echo, empty output, or the broken
+       region is the whole span) → bisect in half, recurse into both.
+    5. Depth limit or the group's work budget exhausted → fall back the
+       remaining (sub-)span to source, counted.
 
-    ``source_lang`` (the job's ``transcript_language``, may be ``None`` if
-    unknown) is threaded through to ``_align_translation`` unchanged at
-    every depth so the echo check's same-language exception applies
-    consistently, including to bisected sub-groups and single-line retries.
+    ``budget`` is the top-level group's ``_GroupBudget``, shared by every
+    recursive call for that group; ``None`` creates one for ``lines``.
+    ``source_lang`` (the job's ``transcript_language``, may be ``None``)
+    is threaded through unchanged so the echo check's same-language
+    exception applies at every depth.
     """
     if not lines:
         return [], 0
+    if budget is None:
+        budget = _GroupBudget.for_group(lines)
 
-    if not budget.try_consume():
-        return list(lines), len(lines)
+    n = len(lines)
+    cost = _call_cost(lines)
+    if not budget.try_consume(cost):
+        _budget_out(budget, lang, depth, n)
+        return list(lines), n
 
     output_lines = await _stream_group(lines, lang, prompt_template, on_delta=on_delta)
-    aligned = _align_translation(
+    check = _check_translation(
         lines, output_lines, source_lang=source_lang, target_lang=lang.code,
     )
-    if aligned is not None:
-        return aligned, 0
+    if check.aligned is not None:
+        return check.aligned, 0
 
-    if len(lines) == 1:
-        if not budget.try_consume():
+    if n == 1:
+        _log_rejection(budget, lang, depth, n, check.reason, "retry")
+        if not budget.try_consume(cost):
+            _budget_out(budget, lang, depth, n)
             return list(lines), 1
         retry_output = await _stream_group(lines, lang, prompt_template, on_delta=on_delta)
-        retry_aligned = _align_translation(
+        retry = _check_translation(
             lines, retry_output, source_lang=source_lang, target_lang=lang.code,
         )
-        if retry_aligned is not None:
-            return retry_aligned, 0
+        if retry.aligned is not None:
+            return retry.aligned, 0
+        _log_rejection(budget, lang, depth, n, retry.reason, "fallback")
         return list(lines), 1
 
-    if depth >= _MAX_BISECT_DEPTH:
-        return list(lines), len(lines)
+    regions = check.regions
+    if check.kept is not None and regions and regions != [(0, n)]:
+        redo = sum(e - s for s, e in regions)
+        at_limit = depth >= _MAX_BISECT_DEPTH
+        _log_rejection(
+            budget, lang, depth, n, check.reason,
+            f"salvage keep={n - redo} redo={redo} in {len(regions)} region(s)"
+            + (" as fallback (depth limit)" if at_limit else ""),
+        )
+        result: list[str] = [k if k is not None else src for k, src in zip(check.kept, lines, strict=True)]
+        fallback = 0
+        for s, e in regions:
+            if at_limit:
+                sub, sub_fb = list(lines[s:e]), e - s
+            else:
+                sub, sub_fb = await _translate_group(
+                    lines[s:e], lang, prompt_template, depth=depth + 1,
+                    budget=budget, on_delta=on_delta, source_lang=source_lang,
+                )
+            result[s:e] = sub
+            fallback += sub_fb
+        return result, fallback
 
+    if depth >= _MAX_BISECT_DEPTH:
+        _log_rejection(budget, lang, depth, n, check.reason, "fallback (depth limit)")
+        return list(lines), n
+
+    _log_rejection(budget, lang, depth, n, check.reason, "bisect")
     # Progress must not freeze for the whole duration of a bisecting
     # group — that's the SLOWEST case (several LLM calls deep) — so keep
     # reporting through the recursion. A sub-call's fraction is computed
     # against the ORIGINAL group's line count (the closure `_run` built),
     # so it under-reports relative to what's already been published; that
     # is harmless because ``_publish_pct`` only ever moves forward.
-    mid = len(lines) // 2
+    mid = n // 2
     left_out, left_fallback = await _translate_group(
         lines[:mid], lang, prompt_template, depth=depth + 1, budget=budget,
         on_delta=on_delta, source_lang=source_lang,
@@ -799,6 +1181,12 @@ async def _run(job_id: str, lang: Language) -> None:
     read) and lets the chip show "running 0%" with a spinner during the
     wait.
 
+    Continues from the row's stored ``text`` when it lines up with the
+    source (see ``_reusable_lines``): only lines still identical to the
+    source are translated, in contiguous runs. The text is checkpointed
+    after every group (marked sources only), so a restart or a failure
+    loses at most the group in flight.
+
     Result status: ``done`` when every source line ended up translated,
     ``partial`` when some lines fell back to source text (see
     ``_translate_group``), ``failed`` only on an outright exception (e.g.
@@ -811,9 +1199,6 @@ async def _run(job_id: str, lang: Language) -> None:
         # recorded by ``_wait_for_source_text``.
         return
     source_text, source_lang = waited
-
-    _update_status(job_id, lang.code, status="running", progress_percent=0)
-    _publish_translation_event(job_id, lang.code, "running", 0, None)
 
     input_lines = source_text.splitlines()
     total_lines = len(input_lines)
@@ -829,24 +1214,47 @@ async def _run(job_id: str, lang: Language) -> None:
         )
         return
 
-    groups = pack_lines(input_lines, target_tokens=_TRANSCRIPT_CHUNK_TOKENS)
+    # Continue a previous attempt (Retry, or a restart mid-retry) when the
+    # stored text still lines up with the source; otherwise start over.
+    stored_text = _load_stored_text(job_id, lang.code)
+    previous = _reusable_lines(input_lines, stored_text)
+    if previous is None:
+        if stored_text:
+            log.info(
+                "translator: job=%s lang=%s stored text does not match the "
+                "source; translating from scratch", job_id, lang.code,
+            )
+        base = list(input_lines)
+        runs = [(0, total_lines)]
+    else:
+        base = previous
+        runs = _contiguous_runs([
+            i for i in range(total_lines)
+            if _needs_translation(input_lines[i], previous[i])
+        ])
+    todo_count = sum(e - s for s, e in runs)
+    kept_count = total_lines - todo_count
+    all_marked = all(_extract_marker(line) is not None for line in input_lines)
+
+    # (start index, group) work items — each run packed separately so a
+    # group never spans an already-translated line.
+    work: list[tuple[int, list[str]]] = []
+    for run_start, run_end in runs:
+        offset = run_start
+        for group in pack_lines(input_lines[run_start:run_end], target_tokens=_TRANSCRIPT_CHUNK_TOKENS):
+            work.append((offset, group))
+            offset += len(group)
+        assert offset == run_end
     prompt_template = _load_prompt()
-    # See ``_CALL_BUDGET_FLOOR``/``_CALL_BUDGET_PER_BAD_REGION`` for the
-    # derivation: one call per group, plus room for two fully-isolated bad
-    # regions to each reach max bisection depth.
-    call_budget_limit = max(
-        _CALL_BUDGET_FLOOR,
-        len(groups) + 2 * _CALL_BUDGET_PER_BAD_REGION,
-    )
-    budget = _CallBudget(call_budget_limit)
 
     # Progress reporting: percent is round(100 * resolved_lines /
-    # total_lines), where a line counts as "resolved" only once a group
-    # finishes (translated or fallen back) — never decreases, and gets an
-    # in-flight nudge while the current group is still streaming so the
-    # chip doesn't sit frozen through a long group. Throttled to ≤ one
-    # publish per 100 ms so a fast LLM doesn't spam /events with a frame
-    # per token.
+    # total_lines), where already-translated lines kept from a previous
+    # attempt count as resolved from the start, and a line counts as
+    # "resolved" only once a group finishes (translated or fallen back) —
+    # never decreases, and gets an in-flight nudge while the current group
+    # is still streaming so the chip doesn't sit frozen through a long
+    # group. Throttled to ≤ one publish per 100 ms so a fast LLM doesn't
+    # spam /events with a frame per token.
     publish_min_interval = 0.10
     last_published_at = 0.0
     last_published_pct = -1
@@ -872,20 +1280,23 @@ async def _run(job_id: str, lang: Language) -> None:
             job_id, lang.code, "running", pct, None,
         )
 
-    resolved_lines = 0
-    all_output_lines: list[str] = []
+    resolved_lines = kept_count
+    _publish_pct(int(round(100 * resolved_lines / total_lines)))
+
+    # One output slot per source line: a kept line, its translation, or (for
+    # markerless output that isn't line-aligned) a whole group's output on
+    # the group's first slot.
+    slots: list[list[str]] = [[line] for line in base]
     total_fallback = 0
+    calls = 0
+    started_at = time.monotonic()
 
     try:
-        for group in groups:
+        for start, group in work:
             # Park here if the user paused the queue. The LLM call below
             # also re-checks via respect_pause=True so we don't sneak
             # past a flip that happened between iterations.
             await _checkpoint_pause_translation()
-
-            group_start_pct = int(round(100 * resolved_lines / total_lines))
-            if group_start_pct != last_published_pct:
-                _publish_pct(group_start_pct)
 
             group_len = len(group)
             group_resolved_base = resolved_lines
@@ -903,19 +1314,38 @@ async def _run(job_id: str, lang: Language) -> None:
                 if pct > last_published_pct and now - last_published_at >= publish_min_interval:
                     _publish_pct(pct)
 
-            output_lines, fallback_count = await _translate_group(
-                group, lang, prompt_template,
-                depth=0, budget=budget, on_delta=_on_delta, source_lang=source_lang,
-            )
-            all_output_lines.extend(output_lines)
+            budget = _GroupBudget.for_group(group, job_id=job_id)
+            try:
+                output_lines, fallback_count = await _translate_group(
+                    group, lang, prompt_template,
+                    depth=0, budget=budget, on_delta=_on_delta, source_lang=source_lang,
+                )
+            finally:
+                calls += budget.calls
+            if len(output_lines) == group_len:
+                for k, out_line in enumerate(output_lines):
+                    slots[start + k] = [out_line]
+            else:
+                slots[start] = list(output_lines)
+                for k in range(1, group_len):
+                    slots[start + k] = []
             total_fallback += fallback_count
             resolved_lines += group_len
 
-            group_done_pct = int(round(100 * resolved_lines / total_lines))
-            if group_done_pct != last_published_pct:
-                _publish_pct(group_done_pct)
+            if all_marked:
+                # Checkpoint so a restart or a later failure can continue
+                # from here instead of from scratch.
+                _update_status(
+                    job_id, lang.code,
+                    status="running",
+                    progress_percent=max(last_published_pct, 0),
+                    text="\n".join(line for slot in slots for line in slot),
+                )
+            _publish_pct(int(round(100 * resolved_lines / total_lines)))
     except Exception as exc:
         log.exception("translation failed for job %s lang %s", job_id, lang.code)
+        # Stored text (checkpointed or from a previous attempt) is left
+        # alone so the next retry can continue from it.
         _update_status(
             job_id, lang.code,
             status="failed",
@@ -927,7 +1357,14 @@ async def _run(job_id: str, lang: Language) -> None:
         )
         return
 
-    full = "\n".join(all_output_lines).strip()
+    log.info(
+        "translator: finished job=%s lang=%s calls=%d translated=%d kept=%d "
+        "left=%d seconds=%.1f",
+        job_id, lang.code, calls, todo_count - total_fallback, kept_count,
+        total_fallback, time.monotonic() - started_at,
+    )
+
+    full = "\n".join(line for slot in slots for line in slot).strip()
     if not full:
         _update_status(
             job_id, lang.code,
@@ -958,6 +1395,50 @@ async def _run(job_id: str, lang: Language) -> None:
         error=error,
     )
     _publish_translation_event(job_id, lang.code, status, 100, error)
+
+
+def _load_stored_text(job_id: str, language_code: str) -> str | None:
+    with session_scope() as session:
+        row = session.get(TranscriptTranslation, (job_id, language_code))
+        return row.text if row is not None else None
+
+
+def _reusable_lines(input_lines: list[str], stored_text: str | None) -> list[str] | None:
+    """The stored translation split into lines, if a retry can continue
+    from it: every source line has a marker and the stored text has the
+    same number of lines with the same markers in the same order.
+    ``None`` → translate from scratch."""
+    if not stored_text:
+        return None
+    stored = stored_text.splitlines()
+    if len(stored) != len(input_lines):
+        return None
+    for src, out in zip(input_lines, stored, strict=True):
+        p_src = _extract_marker(src)
+        p_out = _extract_marker(out)
+        if p_src is None or p_out is None or p_src[0] != p_out[0]:
+            return None
+    return stored
+
+
+def _needs_translation(source_line: str, stored_line: str) -> bool:
+    """A stored line still identical to its source is untranslated (it
+    fell back last time). Marker-only lines have nothing to translate."""
+    parsed = _extract_marker(source_line)
+    if parsed is not None and not parsed[1].strip():
+        return False
+    return stored_line.strip() == source_line.strip()
+
+
+def _contiguous_runs(indices: list[int]) -> list[tuple[int, int]]:
+    """Sorted indices → half-open ``(start, end)`` runs."""
+    runs: list[tuple[int, int]] = []
+    for i in indices:
+        if runs and runs[-1][1] == i:
+            runs[-1] = (runs[-1][0], i + 1)
+        else:
+            runs.append((i, i + 1))
+    return runs
 
 
 async def _checkpoint_pause_translation() -> None:
