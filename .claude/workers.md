@@ -307,6 +307,19 @@ bracket annotations get none; renumbered by first appearance; fewer than 2
 speakers = nothing attached. Only `raw_segments_json` gets `"speaker"`;
 `raw_text` stays unlabelled (search, deixis, translation read it).
 
+## ASR context prompt is opt-in and never fails a job
+
+`whisper.context_prompt` (default off). runner.py builds it before the
+"transcribing" ticker starts (`_build_asr_context` + `workers/asr_context.py`),
+probing yt-dlp metadata then if not already done and reusing it afterwards
+(never twice). Title: yt-dlp's when the extractor is dedicated
+(`_trusted_meta_title`, shared with the title backfill); for kind=media the
+page title otherwise; a YouTube job with no trusted title gets no prompt
+(stale SPA title). The language pin still only sees the media early probe.
+`transcribe_audio(context_prompt=...)` sets the `_context_prompt` ContextVar
+that `_post_audio` reads, so every request (single, chunks, rechecks, 413
+fallback) carries it; diagnostics record only `context_prompt_chars`.
+
 ## Downloaded audio is per-job
 
 `runner` downloads into `<data_dir>/audio/job-<id>/` (`_job_audio_dir`),

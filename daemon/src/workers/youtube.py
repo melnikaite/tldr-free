@@ -1072,6 +1072,7 @@ def _fetch_video_metadata_sync(
             info = ydl.extract_info(url, download=False) or {}
         return {
             "title": info.get("title"),
+            "description": info.get("description"),
             "language": info.get("language") or info.get("original_language"),
             "duration": info.get("duration"),
             # Which yt-dlp extractor actually handled this URL — "generic"

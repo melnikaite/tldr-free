@@ -627,6 +627,13 @@ daemon labels who spoke when after transcription. The whole file goes out in
 one request; names can be set in the side panel and reach later Q&A answers.
 Empty (default) = off; any failure leaves the transcript unlabelled.
 
+For context-aware ASR models (VibeVoice-ASR, Qwen3-ASR through LocalAI newer
+than v5.3.1), `whisper.context_prompt: true` sends the material's title and a
+cleaned description (no links, timecodes or hashtags; at most 600 chars) as
+the `prompt` field of every transcription request, so names and terms come
+out spelled right. Off by default: plain Whisper reads `prompt` as preceding
+transcript text, and the setting shares title/description with the backend.
+
 <details>
 <summary><strong>Cloud transcription — who actually offers it</strong> (most LLM providers have no audio API at all)</summary>
 

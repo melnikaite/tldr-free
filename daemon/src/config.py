@@ -268,6 +268,12 @@ class WhisperConfig(_ApiKeyConfigMixin):
     # whole file is sent once after ASR and each transcript segment gets a
     # speaker; any failure just leaves the transcript unlabelled.
     diarization_model: str = ""
+    # Send the material's title + description as the `prompt` form field so a
+    # context-aware ASR model (VibeVoice-ASR, Qwen3-ASR via LocalAI > v5.3.1)
+    # spells names and terms right. Opt-in: plain Whisper treats `prompt` as
+    # preceding transcript text (~224 tokens), not topic context, and it
+    # sends title/description to whatever backend is configured.
+    context_prompt: bool = False
 
 
 # ISO 639-1 → English language name. Small enough to inline; covers the

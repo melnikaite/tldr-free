@@ -37,7 +37,7 @@ from src.api.schemas import JobStatus, TranscriptSource
 from src.config import get_config
 from src.llm import degeneration, languages
 from src.llm import summary as llm_summary
-from src.workers import diarize, timecodes, transcribe, transcribe_progress, youtube
+from src.workers import asr_context, diarize, timecodes, transcribe, transcribe_progress, youtube
 from src.workers.broker import (
     delta_event,
     done_event,
@@ -86,6 +86,29 @@ def _learned_transcribe_rate(repo_module: object) -> float | None:
 # actual downloaded file — the required, always-correct fallback, since by
 # this point the file is real and local. See ``_process_one`` below.
 MEDIA_MIN_DURATION_SECONDS = 12.0
+
+
+def _trusted_meta_title(metadata: dict[str, Any]) -> bool:
+    """yt-dlp's title is trusted only from a dedicated (non-generic) extractor."""
+    extractor = metadata.get("extractor")
+    return bool(extractor) and extractor != "generic"
+
+
+def _build_asr_context(
+    metadata: dict[str, Any], *, page_title: str | None, is_media: bool
+) -> str | None:
+    """Title + description for the ASR ``prompt``. A YouTube job without a
+    trusted yt-dlp title gets none: the scraped SPA title may be stale."""
+    meta_title = metadata.get("title")
+    meta_title = meta_title.strip() if isinstance(meta_title, str) else None
+    chosen: str | None = None
+    if meta_title and _trusted_meta_title(metadata):
+        chosen = meta_title
+    elif is_media:
+        chosen = (page_title or "").strip() or meta_title
+    if not chosen:
+        return None
+    return asr_context.build_context_prompt(chosen, metadata.get("description"))
 
 
 def _known_duration(value: Any) -> float | None:
@@ -463,6 +486,26 @@ async def _process_one(
             status=JobStatus.RUNNING.value,
             progress_stage="transcribing",
         )
+        # Optional ASR topic context (whisper.context_prompt). Probed here,
+        # before the progress ticker starts, and reused after transcription.
+        # The language pin only uses the media early probe, as before.
+        early_language = metadata.get("language")
+        context_prompt: str | None = None
+        if get_config().whisper.context_prompt:
+            try:
+                if not metadata_fetched:
+                    metadata = await youtube.fetch_video_metadata(
+                        url=task_url, cookies=task_cookies, scratch_dir=_audio_dir(),
+                        http_headers=task_http_headers,
+                    )
+                    metadata_fetched = True
+                context_prompt = _build_asr_context(metadata, page_title=title, is_media=is_media)
+            except Exception:  # noqa: BLE001 — context is a bonus, never fails the job
+                log.warning("runner: building ASR context failed for %s", task_job_id, exc_info=True)
+        transcribe_kwargs: dict[str, Any] = {}
+        if context_prompt:
+            transcribe_kwargs["context_prompt"] = context_prompt
+
         # The backend gives no mid-request progress, so the percent is an
         # estimate (workers/transcribe_progress.py): a ticker republishes
         # the stage with ~percent whenever its integer value changes. It is
@@ -501,7 +544,8 @@ async def _process_one(
             whisper_result = await transcribe.transcribe_audio(
                 audio_path,
                 total_duration=audio_duration,
-                metadata_language=metadata.get("language"),
+                metadata_language=early_language,
+                **transcribe_kwargs,
             )
         finally:
             await transcribe_progress.stop_ticker(ticker)
@@ -611,10 +655,11 @@ async def _process_one(
                 http_headers=task_http_headers,
             )
         meta_title = metadata.get("title")
-        if isinstance(meta_title, str) and meta_title.strip():
-            extractor = metadata.get("extractor")
-            if (extractor and extractor != "generic") or not (title and title.strip()):
-                title = meta_title.strip()
+        if (
+            isinstance(meta_title, str) and meta_title.strip()
+            and (_trusted_meta_title(metadata) or not (title and title.strip()))
+        ):
+            title = meta_title.strip()
         if whisper_language is None:
             whisper_language = languages.short_lang_code(metadata.get("language"))
         # Last resort: guess from the transcript text itself (LocalAI Whisper

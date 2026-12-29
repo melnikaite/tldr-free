@@ -128,6 +128,12 @@ whisper:
   # vad_model). Empty = off. Labels speakers in the transcript and passes
   # them to the summary and Q&A.
   # diarization_model: parakeet-cpp-nemotron-3-diarization
+  # Send the material's title + description as the ASR `prompt` so a
+  # context-aware model (VibeVoice-ASR, Qwen3-ASR via LocalAI newer than
+  # v5.3.1) spells names right. Off by default: plain Whisper treats `prompt`
+  # as preceding transcript text, and it shares title/description with the
+  # configured backend.
+  # context_prompt: false
 
 # ---------------------------------------------------------------------------
 # Backend: Gemma 4 E4B (Ollama) — uncomment to switch back from the Qwen3-VL

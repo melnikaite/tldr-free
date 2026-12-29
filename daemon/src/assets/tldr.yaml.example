@@ -100,6 +100,12 @@ whisper:
   # in flight, so whoever holds it keeps it until their own chunk finishes);
   # 2 is the minimum that lets a second job's request actually slip in.
   max_concurrent_requests: 2
+  # Send the material's title + description as the ASR `prompt` so a
+  # context-aware model (VibeVoice-ASR, Qwen3-ASR via LocalAI newer than
+  # v5.3.1) spells names right. Off by default: plain Whisper treats `prompt`
+  # as preceding transcript text, and it shares title/description with the
+  # configured backend.
+  # context_prompt: false
 
 # ---------------------------------------------------------------------------
 # Backend: LM Studio (LLM) + mlx-openai-server (Whisper)

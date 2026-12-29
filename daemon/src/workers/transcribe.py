@@ -305,6 +305,12 @@ progress_tracker: contextvars.ContextVar[TranscribeProgress | None] = contextvar
     "transcribe_progress_tracker", default=None
 )
 
+# Topic context for context-aware ASR models, sent as the `prompt` form field
+# on every request of the current transcribe_audio() call (see asr_context).
+_context_prompt: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "transcribe_context_prompt", default=None
+)
+
 
 def _progress_call(tracker: TranscribeProgress | None, method: str, *args: float) -> None:
     if tracker is None:
@@ -522,6 +528,8 @@ class TranscribeDiagnostics:
     # Job.transcript_language.
     pinned_language: str | None = None
     language_pin_source: str = "unpinned"
+    # Length of the ASR context prompt sent (never the text itself).
+    context_prompt_chars: int = 0
     # Phase 6 (owner ruling, 2026-08-28 — "a wrong transcript beats a
     # hole"): every span where the recheck budget ran out unresolved but
     # the FIRST PASS had produced something, so the original (low-
@@ -941,6 +949,7 @@ async def transcribe_audio(
     *,
     total_duration: float | None,
     metadata_language: str | None = None,
+    context_prompt: str | None = None,
 ) -> TranscribeResult:
     """Transcribe the audio, splitting it first if it exceeds the upload cap.
 
@@ -996,6 +1005,27 @@ async def transcribe_audio(
     running concurrently in the worker pool. See ``_call_whisper`` and
     ``_global_whisper_lock`` for the rest of the gating.
     """
+    normalized_metadata_language = _normalize_metadata_language(metadata_language)
+    context_prompt = context_prompt or None
+    prompt_token = _context_prompt.set(context_prompt)
+    try:
+        return await _transcribe_audio_inner(
+            audio_path,
+            total_duration=total_duration,
+            normalized_metadata_language=normalized_metadata_language,
+            context_prompt_chars=len(context_prompt or ""),
+        )
+    finally:
+        _context_prompt.reset(prompt_token)
+
+
+async def _transcribe_audio_inner(
+    audio_path: Path,
+    *,
+    total_duration: float | None,
+    normalized_metadata_language: str | None,
+    context_prompt_chars: int,
+) -> TranscribeResult:
     per_job_lock = asyncio.Semaphore(1)
     cfg = get_config().whisper
     # Raw configured cap (whisper.max_upload_mb, MiB -> bytes) — kept around
@@ -1007,7 +1037,6 @@ async def transcribe_audio(
     max_bytes = max(1, cfg.max_upload_mb) * 1024 * 1024
     budget = _upload_budget_bytes(max_bytes)
     size = audio_path.stat().st_size
-    normalized_metadata_language = _normalize_metadata_language(metadata_language)
 
     # Non-sensitive diagnostic record for this call — see
     # TranscribeDiagnostics. Built up as the call proceeds and handed back
@@ -1018,6 +1047,7 @@ async def transcribe_audio(
         whisper_backend_base_url=cfg.base_url,
         whisper_model=cfg.model,
         yt_dlp_version=_yt_dlp_version(),
+        context_prompt_chars=context_prompt_chars,
     )
 
     if size <= budget:
@@ -3000,6 +3030,9 @@ async def _post_audio(audio_path: Path, *, language: str | None = None) -> dict[
         data = {"model": cfg.model, "response_format": "verbose_json"}
         if language:
             data["language"] = language
+        context_prompt = _context_prompt.get()
+        if context_prompt:
+            data["prompt"] = context_prompt
         async with httpx.AsyncClient(timeout=None) as client:
             r = await client.post(endpoint, headers=headers, data=data, files=files)
             r.raise_for_status()
